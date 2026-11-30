@@ -7,7 +7,8 @@
 #   ./evals/run_baseline.sh --dry-run       # 只做预检，不调 LLM、不花钱
 #   ./evals/run_baseline.sh --smoke         # 2 题冒烟（验证链路，几分钟）
 #   RERANKER=ms-marco ./evals/run_baseline.sh  # 只取 RRF，不做 BGE 精排
-#   DATASET=evals/datasets/qa_dataset_v4.yaml ./evals/run_baseline.sh  # 24 题优化版（v3 冻结）
+#   DATASET=evals/datasets/qa_dataset_v3.yaml ./evals/run_baseline.sh  # 20 题冻结版
+#   # v4 已改为 60 题四分类（agent 评测用 python -m evals.run --set v4）；旧 24 题见 git a2d9311
 #   TAG=my_baseline ./evals/run_baseline.sh # 自定义归档目录名
 #   ./evals/run_baseline.sh --tag my_baseline  # 同上，作为命令行参数（推荐，不易写错）
 #

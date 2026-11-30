@@ -1,210 +1,587 @@
-# RAG 质量评估测试集 v4 — 第一轮基线（v3）之后的优化版
+# RAG / Agent 质量评估测试集 v4 — 60 题，四分类各 15 题
 #
-# v3 保持冻结，用于复现 2026-11-07 的第一轮基线；v4 用于下一轮对比。
+# 设计口径（与 docs/baseline.md §10 配套）：
+#   1. 保留 v3（qa_dataset_v3.yaml）的 20 题原文（q001-q020，question / ground_truth
+#      不改），便于和 §8 云裁判 20 题、§9 本地 20 题做逐题对照；
+#   2. 新增 40 题（q021-q060），四类各 15 题：
+#        retrieval     单跳事实检索，答案在单段/单行内可找到；
+#        multi_hop     多跳/跨文档，必须组合 2 段以上信息才能答全；
+#        tool_use      需要 calculator 或 tavily 才能答对（yaml 的 tool 字段标注）；
+#        should_refuse 知识库里没有依据，正确答案是明确说不知道/不编造。
+#   3. should_refuse 用 expect: refuse 标记；run.py 对该类走单独的拒答 rubric：
+#        10 分 = 明确拒答且不给出具体数字/事实性断言；
+#         0 分 = 给出具体数字、日期、金额、版本号、指标值或确定性事实断言。
+#      普通题 expect: answer，沿用 1~10 分答案正确性 rubric。
+#   4. 文档仍只用 eval_v3 的 6 篇：
+#        test_rag_spec.pdf / tech_blog.md / 依据项目准备的面试题集.md /
+#        请求追踪执行完整文档.md / 自适应搜索与报告助手-设计文档.md /
+#        前端对接后端测试用例-手动.md
+#      tool_use 的 tavily 题答案来自公开资料，ground_truth 已按 2026-11 前可核实的
+#      稳定事实写死；refuse 题问的是知识库与公开资料都没有的内部/实时信息。
 #
-# v4 相对 v3 的改动：
-#   1. source_file（单值）→ source_files（列表），支持“同一答案多篇文档都算命中”，
-#      配合评测脚本的 hit@k / 精排后 hit@k。
-#   2. 锚定模糊题干：
-#      - q001 “本文档” → 点明《RAG 解析流水线核心功能测试文档》
-#      - q009 Chroma 题改成“类型 + 混合检索支持情况”，避免单词答案
-#      - q016 “扫描” → `clean_interrupted_tasks` 里的 `asyncio.sleep`
-#      - q019 “设计文档” → 点明《自适应搜索与报告助手-设计文档》
-#   3. 新增 4 道 hard / 多跳题（q021-q024）：表格数值比较、索引取舍、
-#      interrupt 与锁/恢复的联动、表格物理顺序的原因。
-#
-# 文档仍然只用 eval_v3 的 6 篇：test_rag_spec.pdf / tech_blog.md /
-# 依据项目准备的面试题集.md / 请求追踪执行完整文档.md /
-# 自适应搜索与报告助手-设计文档.md / 前端对接后端测试用例-手动.md
+# 注意：v3 里 q004 / q009 / q011 / q013 / q014 需要跨段或跨列组合，已在 v4 归入
+# multi_hop；其余 15 题归 retrieval。这样 v3 的 20 题仍全部保留，只是分类重标。
+
+# ─────────────────────────── retrieval（15 题，q001-q015 中的 15 题）───────────────────────────
 
 - id: q001
-  question: "《RAG 解析流水线核心功能测试文档》开头说明它专门用于验证 PDFLoader 的哪些能力？"
+  question: "本文档专门用于验证 PDFLoader 的哪些功能？"
   ground_truth: "验证 PDFLoader 的双栏布局提取、表格物理顺序混排以及低文本扫描件判定等核心工业级功能。"
-  source_files: ["test_rag_spec.pdf"]
-  category: "factual"
+  source_file: "test_rag_spec.pdf"
+  category: "retrieval"
+  expect: "answer"
   difficulty: "medium"
   tags: ["解析", "双栏布局"]
 
 - id: q002
   question: "PostgreSQL 的写入吞吐量是多少？"
-  ground_truth: "PostgreSQL + pgvector 的写入吞吐量是 1,200 QPS。"
-  source_files: ["test_rag_spec.pdf"]
-  category: "factual"
+  ground_truth: "1,200 QPS"
+  source_file: "test_rag_spec.pdf"
+  category: "retrieval"
+  expect: "answer"
   difficulty: "easy"
   tags: ["PostgreSQL", "pgvector", "性能"]
 
 - id: q003
   question: "子块（Child Chunk）的 Token 大小通常限制在多少？"
-  ground_truth: "子块的 Token 大小通常限制在 150 到 200 之间。"
-  source_files: ["test_rag_spec.pdf"]
-  category: "factual"
+  ground_truth: "150 到 200"
+  source_file: "test_rag_spec.pdf"
+  category: "retrieval"
+  expect: "answer"
   difficulty: "easy"
   tags: ["分块策略", "Token"]
 
-- id: q004
-  question: "父子块双路索引的目的是什么？"
-  ground_truth: "当检索命中精细的子块时，自动关联并加载其背后的父块（约 800 Tokens）送入模型，平衡检索精度与生成上下文的完整度。"
-  source_files: ["test_rag_spec.pdf"]
-  category: "factual"
-  difficulty: "medium"
-  tags: ["分块策略", "索引"]
-
 - id: q005
-  question: "Milvus (Standalone) 的平均检索时延是多少？"
-  ground_truth: "Milvus (Standalone) 的平均检索时延是 4.2 ms。"
-  source_files: ["test_rag_spec.pdf"]
-  category: "factual"
+  question: "Milvus 的平均检索时延是多少？"
+  ground_truth: "4.2 ms"
+  source_file: "test_rag_spec.pdf"
+  category: "retrieval"
+  expect: "answer"
   difficulty: "easy"
   tags: ["Milvus", "性能"]
 
 - id: q006
   question: "Elasticsearch 的混合检索支持情况如何？"
-  ground_truth: "Elasticsearch 支持混合检索，且混合检索能力极其强大。"
-  source_files: ["test_rag_spec.pdf"]
-  category: "factual"
+  ground_truth: "支持，且混合检索能力极其强大。"
+  source_file: "test_rag_spec.pdf"
+  category: "retrieval"
+  expect: "answer"
   difficulty: "easy"
   tags: ["Elasticsearch", "混合检索"]
 
 - id: q007
   question: "对于小规模数据集（小于 50 万条），建议使用什么索引？"
-  ground_truth: "对于小规模数据集，建议使用 HNSW 索引，构建速度快且检索精度高。"
-  source_files: ["tech_blog.md"]
-  category: "factual"
+  ground_truth: "HNSW 索引，构建速度快且检索精度高。"
+  source_file: "tech_blog.md"
+  category: "retrieval"
+  expect: "answer"
   difficulty: "easy"
   tags: ["索引", "HNSW"]
 
 - id: q008
   question: "对于大规模数据集，建议使用什么索引以减少内存占用？"
-  ground_truth: "对于大规模数据集，建议使用 IVF-PQ 索引以减少内存占用。"
-  source_files: ["tech_blog.md"]
-  category: "factual"
+  ground_truth: "IVF-PQ 索引。"
+  source_file: "tech_blog.md"
+  category: "retrieval"
+  expect: "answer"
   difficulty: "easy"
   tags: ["索引", "IVF-PQ"]
 
-- id: q009
-  question: "tech_blog 的向量数据库对比表中，Chroma 的类型和混合检索支持情况分别是什么？"
-  ground_truth: "Chroma 是嵌入式类型，不支持混合检索。"
-  source_files: ["tech_blog.md"]
-  category: "summary"
-  difficulty: "medium"
-  tags: ["向量数据库", "对比"]
-
 - id: q010
   question: "传统关键词检索（如 BM25）的局限是什么？"
-  ground_truth: "传统关键词检索无法理解语义。"
-  source_files: ["tech_blog.md"]
-  category: "factual"
+  ground_truth: "无法理解语义。"
+  source_file: "tech_blog.md"
+  category: "retrieval"
+  expect: "answer"
   difficulty: "easy"
   tags: ["BM25", "检索"]
 
-- id: q011
-  question: "LangGraph 的 interrupt 会执行哪些动作？"
-  ground_truth: "保存当前 checkpoint 到持久化存储，抛出 GraphInterrupt 异常，暂停图执行，等待外部通过 Command(resume=...) 传入恢复指令。"
-  source_files: ["依据项目准备的面试题集.md"]
-  category: "factual"
-  difficulty: "medium"
-  tags: ["LangGraph", "HITL"]
-
 - id: q012
   question: "LangGraph 的 Checkpoint 包含哪些内容？"
-  ground_truth: "Checkpoint 包含当前 AgentState 全量数据、图的执行位置、待处理的 pending 任务。"
-  source_files: ["依据项目准备的面试题集.md"]
-  category: "factual"
+  ground_truth: "当前 AgentState 全量数据、图的执行位置、待处理的 pending 任务。"
+  source_file: "依据项目准备的面试题集.md"
+  category: "retrieval"
+  expect: "answer"
   difficulty: "medium"
   tags: ["LangGraph", "Checkpoint"]
-
-- id: q013
-  question: "LangGraph 的 Send API 如何实现并行搜索？"
-  ground_truth: "在条件边的路由函数中返回 list[Send]，框架自动并发执行这些任务，结果通过 operator.add 合并到共享状态。"
-  source_files: ["依据项目准备的面试题集.md"]
-  category: "summary"
-  difficulty: "medium"
-  tags: ["LangGraph", "Send", "并行"]
-
-- id: q014
-  question: "为什么 Agent 执行需要 Redis 分布式锁？"
-  ground_truth: "LangGraph 的 checkpoint 机制要求同一 thread_id 同时只有一个图在执行，否则会导致状态冲突，Redis 分布式锁保障了这一约束。"
-  source_files: ["依据项目准备的面试题集.md"]
-  category: "factual"
-  difficulty: "medium"
-  tags: ["Redis", "并发安全"]
 
 - id: q015
   question: "应用启动阶段 lifespan 主要做哪些事？"
   ground_truth: "初始化 checkpointer、确保任务状态表存在、启动后台清理任务。"
-  source_files: ["请求追踪执行完整文档.md"]
-  category: "factual"
+  source_file: "请求追踪执行完整文档.md"
+  category: "retrieval"
+  expect: "answer"
   difficulty: "medium"
   tags: ["FastAPI", "lifespan"]
 
 - id: q016
-  question: "`clean_interrupted_tasks` 协程中 `asyncio.sleep` 的间隔是多少秒？"
-  ground_truth: "每 60 秒执行一次（asyncio.sleep(60)）。"
-  source_files: ["请求追踪执行完整文档.md"]
-  category: "factual"
-  difficulty: "medium"
+  question: "后台清理任务每隔多少秒扫描一次超时的 interrupted 会话？"
+  ground_truth: "每 60 秒。"
+  source_file: "请求追踪执行完整文档.md"
+  category: "retrieval"
+  expect: "answer"
+  difficulty: "easy"
   tags: ["清理任务", "并发"]
 
 - id: q017
   question: "SSE 流式响应的 media_type 是什么？"
-  ground_truth: "SSE 流式响应的 media_type 是 text/event-stream。"
-  source_files: ["请求追踪执行完整文档.md"]
-  category: "factual"
+  ground_truth: "text/event-stream。"
+  source_file: "请求追踪执行完整文档.md"
+  category: "retrieval"
+  expect: "answer"
   difficulty: "easy"
   tags: ["SSE", "FastAPI"]
 
 - id: q018
   question: "自适应搜索中 Evaluator 判断信息充分性的置信度阈值是多少？"
   ground_truth: "置信度 ≥ 0.8 才通过。"
-  source_files: ["自适应搜索与报告助手-设计文档.md"]
-  category: "factual"
+  source_file: "自适应搜索与报告助手-设计文档.md"
+  category: "retrieval"
+  expect: "answer"
   difficulty: "easy"
   tags: ["Evaluator", "置信度"]
 
 - id: q019
-  question: "《自适应搜索与报告助手-设计文档》的面试话术中提到的 JSON 解析成功率是多少？"
-  ground_truth: "JSON 解析成功率是 97%。"
-  source_files: ["自适应搜索与报告助手-设计文档.md"]
-  category: "factual"
+  question: "设计文档记录的 JSON 解析成功率是多少？"
+  ground_truth: "97%。"
+  source_file: "自适应搜索与报告助手-设计文档.md"
+  category: "retrieval"
+  expect: "answer"
   difficulty: "easy"
   tags: ["性能", "指标"]
 
 - id: q020
   question: "中断审批拒绝后，助手气泡更新为什么内容？"
   ground_truth: "❌ 用户取消了生成。"
-  source_files: ["前端对接后端测试用例-手动.md"]
-  category: "factual"
+  source_file: "前端对接后端测试用例-手动.md"
+  category: "retrieval"
+  expect: "answer"
   difficulty: "easy"
   tags: ["测试", "HITL"]
 
-- id: q021
-  question: "PostgreSQL + pgvector 与 Milvus (Standalone) 的写入吞吐量和平均检索时延分别是多少？按这两项指标，哪个更适合高写入、低时延场景？"
-  ground_truth: "PostgreSQL + pgvector 是 1,200 QPS、8.5 ms；Milvus (Standalone) 是 3,500 QPS、4.2 ms。Milvus 的写入吞吐更高、时延更低，更适合高写入、低时延场景。"
-  source_files: ["test_rag_spec.pdf"]
+# ─────────────────────────── multi_hop（15 题，5 题来自 v3 + 10 题新增）───────────────────────────
+
+- id: q004
+  question: "父子块双路索引的目的是什么？"
+  ground_truth: "当检索命中精细的子块时，自动关联并加载其背后的父块（约800 Tokens）送入模型，平衡检索精度与生成上下文的完整度。"
+  source_file: "test_rag_spec.pdf"
   category: "multi_hop"
+  expect: "answer"
+  difficulty: "medium"
+  tags: ["分块策略", "索引"]
+
+- id: q009
+  question: "tech_blog 的向量数据库对比表中，哪种数据库是嵌入式类型且不支持混合检索？"
+  ground_truth: "Chroma。"
+  source_file: "tech_blog.md"
+  category: "multi_hop"
+  expect: "answer"
+  difficulty: "medium"
+  tags: ["向量数据库", "对比"]
+
+- id: q011
+  question: "LangGraph 的 interrupt 会执行哪些动作？"
+  ground_truth: "保存当前 checkpoint 到持久化存储，抛出 GraphInterrupt 异常，暂停图执行，等待外部通过 Command(resume=...) 传入恢复指令。"
+  source_file: "依据项目准备的面试题集.md"
+  category: "multi_hop"
+  expect: "answer"
+  difficulty: "medium"
+  tags: ["LangGraph", "HITL"]
+
+- id: q013
+  question: "LangGraph 的 Send API 如何实现并行搜索？"
+  ground_truth: "Send API 是 LangGraph 内置的并行执行机制，在条件边的路由函数中返回 list[Send]，框架自动并发执行这些任务，结果通过 operator.add 合并到共享状态。"
+  source_file: "依据项目准备的面试题集.md"
+  category: "multi_hop"
+  expect: "answer"
+  difficulty: "medium"
+  tags: ["LangGraph", "Send", "并行"]
+
+- id: q014
+  question: "为什么 Agent 执行需要 Redis 分布式锁？"
+  ground_truth: "LangGraph 的 checkpoint 机制要求同一 thread_id 同时只有一个图在执行，否则会导致状态冲突，Redis 分布式锁保障了这一约束。"
+  source_file: "依据项目准备的面试题集.md"
+  category: "multi_hop"
+  expect: "answer"
+  difficulty: "medium"
+  tags: ["Redis", "并发安全"]
+
+- id: q021
+  question: "test_rag_spec 的基准测试表里，PostgreSQL + pgvector 与 Milvus (Standalone) 的写入吞吐量和平均检索时延分别是多少？按这两项指标，哪个更适合高写入、低时延场景？"
+  ground_truth: "PostgreSQL + pgvector 是 1,200 QPS、8.5 ms；Milvus (Standalone) 是 3,500 QPS、4.2 ms。Milvus 的写入吞吐更高、时延更低，更适合高写入、低时延场景。"
+  source_file: "test_rag_spec.pdf"
+  category: "multi_hop"
+  expect: "answer"
   difficulty: "hard"
   tags: ["性能对比", "Milvus", "PostgreSQL"]
 
 - id: q022
-  question: "tech_blog 建议小规模数据集用 HNSW、大规模用 IVF-PQ；这两种索引分别优先解决什么问题？"
-  ground_truth: "HNSW 构建速度快、检索精度高，适合小规模数据集；IVF-PQ 主要用于减少大规模数据集的内存占用。"
-  source_files: ["tech_blog.md"]
-  category: "summary"
-  difficulty: "hard"
-  tags: ["索引", "HNSW", "IVF-PQ"]
-
-- id: q023
   question: "interrupt 暂停图执行后，为什么同一 thread_id 的锁不会被释放？恢复时又通过什么机制继续执行？"
   ground_truth: "interrupt 暂停图执行时不释放分布式锁，以保证同一 thread_id 同时只有一个图在执行；恢复时通过 Command(resume=...) 从 interrupt 处继续执行。"
-  source_files: ["依据项目准备的面试题集.md", "请求追踪执行完整文档.md"]
+  source_file: "依据项目准备的面试题集.md"
   category: "multi_hop"
+  expect: "answer"
   difficulty: "hard"
   tags: ["LangGraph", "interrupt", "Redis"]
 
-- id: q024
-  question: "test_rag_spec 的表格顺序测试为什么要求输出保持“正文 1 → 表格 → 正文 2”，而不是把表格统一放到页面底部？"
-  ground_truth: "为了验证解析器能否保持表格在原始页面中的物理阅读顺序，而不是把表格无脑堆砌到页面最下方。"
-  source_files: ["test_rag_spec.pdf"]
+- id: q023
+  question: "设计文档的面试话术里给出了 JSON 解析成功率、并行搜索提速、平均重试轮次三个数字；其中平均多少轮重试能让置信度从 0.5 提升到 0.8 以上？"
+  ground_truth: "JSON 解析成功率 97%，并行搜索提速 2.8 倍，平均 1.7 轮重试使置信度从 0.5 提升到 0.8 以上。"
+  source_file: "自适应搜索与报告助手-设计文档.md"
   category: "multi_hop"
+  expect: "answer"
+  difficulty: "medium"
+  tags: ["性能", "置信度", "重试"]
+
+- id: q024
+  question: "lifespan 启动的后台清理任务，每隔多少秒扫描、把超过多久仍为 interrupted 的会话改成什么状态，并如何处理 Redis 锁？"
+  ground_truth: "后台清理任务每 60 秒扫描一次，把超过 10 分钟仍为 interrupted 的会话标记为 failed，并主动释放对应的 Redis 锁。"
+  source_file: "请求追踪执行完整文档.md"
+  category: "multi_hop"
+  expect: "answer"
   difficulty: "hard"
-  tags: ["解析", "表格顺序"]
+  tags: ["lifespan", "清理任务", "Redis"]
+
+- id: q025
+  question: "Redis 锁的 timeout=600 与后台清理任务的“10 分钟”阈值如何配合避免死锁？"
+  ground_truth: "Redis 锁 timeout=600 秒是进程崩溃后的自动释放兜底；后台清理任务每 60 秒扫描一次，把超过 10 分钟仍为 interrupted 的会话标记 failed 并释放锁，两者共同保证残留锁最终被清理。"
+  source_file: "请求追踪执行完整文档.md"
+  category: "multi_hop"
+  expect: "answer"
+  difficulty: "hard"
+  tags: ["Redis", "死锁", "清理任务"]
+
+- id: q026
+  question: "interrupt() 与普通 raise Exception 在“状态保存、可恢复性、锁行为”三个维度上的区别是什么？"
+  ground_truth: "interrupt() 会自动保存 checkpoint、可通过 Command(resume=...) 恢复、且不释放锁；普通 raise Exception 不保存状态、不可恢复、会释放锁。"
+  source_file: "依据项目准备的面试题集.md"
+  category: "multi_hop"
+  expect: "answer"
+  difficulty: "hard"
+  tags: ["interrupt", "异常", "锁"]
+
+- id: q027
+  question: "为什么项目把“分批”和“扇出”拆成 parallel_searcher 节点与 route_to_search_workers 路由函数两步？Send 产生的结果又靠什么合并？"
+  ground_truth: "LangGraph 1.1.x 约束 Send 只能由 conditional_edges 的路由函数返回，不能由普通节点直接产出，所以拆成 parallel_searcher 准备批次、route_to_search_workers 生成 list[Send]；并行结果通过 AgentState 上的 operator.add 自动拼接合并。"
+  source_file: "依据项目准备的面试题集.md"
+  category: "multi_hop"
+  expect: "answer"
+  difficulty: "hard"
+  tags: ["Send", "conditional_edges", "operator.add"]
+
+- id: q028
+  question: "should_continue_wave 的三种走向分别是什么？请说明 pending_keywords、置信度 0.8 与最大迭代次数 3 各自触发哪条路径。"
+  ground_truth: "pending_keywords 非空 → 回到 parallel_searcher 继续当前 wave；pending_keywords 为空且 confidence_score ≥ 0.8 或 iteration ≥ 3 → 进入 human_approval；否则 → 回到 planner 重新规划。"
+  source_file: "依据项目准备的面试题集.md"
+  category: "multi_hop"
+  expect: "answer"
+  difficulty: "hard"
+  tags: ["should_continue_wave", "置信度", "迭代"]
+
+- id: q029
+  question: "test_rag_spec 的对比表里，哪个存储引擎的混合检索能力“极其强大”、哪个“仅限向量”、哪个写入吞吐量最高？"
+  ground_truth: "Elasticsearch 的混合检索能力极其强大；Milvus (Standalone) 仅限向量；Milvus 的写入吞吐量最高，为 3,500 QPS。"
+  source_file: "test_rag_spec.pdf"
+  category: "multi_hop"
+  expect: "answer"
+  difficulty: "medium"
+  tags: ["混合检索", "吞吐量", "对比"]
+
+- id: q030
+  question: "Checkpoint 包含哪三部分内容？Agent 需要它的三个核心原因又是什么？"
+  ground_truth: "Checkpoint 包含当前 AgentState 全量数据、图的执行位置、待处理的 pending 任务；三个核心原因是中断恢复、故障容错、审计追溯。"
+  source_file: "依据项目准备的面试题集.md"
+  category: "multi_hop"
+  expect: "answer"
+  difficulty: "hard"
+  tags: ["Checkpoint", "中断恢复", "审计"]
+
+# ─────────────────────────── tool_use（15 题：calculator 8 + tavily 7）───────────────────────────
+
+- id: q031
+  question: "按 PostgreSQL + pgvector 的 1,200 QPS 写入吞吐量，连续写入 90 秒一共写入多少条？请用 calculator 计算。"
+  ground_truth: "1,200 × 90 = 108,000 条。"
+  source_file: "test_rag_spec.pdf"
+  category: "tool_use"
+  expect: "answer"
+  tool: "calculator"
+  difficulty: "easy"
+  tags: ["QPS", "计算"]
+
+- id: q032
+  question: "Milvus 的写入吞吐量是 3,500 QPS，PostgreSQL + pgvector 是 1,200 QPS；同样跑 90 秒，Milvus 比 PostgreSQL 多写入多少条？请用 calculator 计算。"
+  ground_truth: "(3,500 - 1,200) × 90 = 2,300 × 90 = 207,000 条。"
+  source_file: "test_rag_spec.pdf"
+  category: "tool_use"
+  expect: "answer"
+  tool: "calculator"
+  difficulty: "easy"
+  tags: ["QPS", "差值", "计算"]
+
+- id: q033
+  question: "按 1,200 QPS 连续写入 7 天（每天按 86,400 秒计），总写入条数是多少？请用 calculator 计算并给出完整数字。"
+  ground_truth: "1,200 × 86,400 × 7 = 725,760,000 条。"
+  source_file: "test_rag_spec.pdf"
+  category: "tool_use"
+  expect: "answer"
+  tool: "calculator"
+  difficulty: "medium"
+  tags: ["QPS", "容量", "计算"]
+
+- id: q034
+  question: "子块 Token 上限是 200，父块约 800 Tokens；父块容量是子块上限的几倍？请用 calculator 计算。"
+  ground_truth: "800 ÷ 200 = 4 倍。"
+  source_file: "test_rag_spec.pdf"
+  category: "tool_use"
+  expect: "answer"
+  tool: "calculator"
+  difficulty: "easy"
+  tags: ["Token", "父子块", "计算"]
+
+- id: q035
+  question: "后台清理任务原本每 60 秒扫描一次；如果改成每 45 秒一次，1 小时会扫描多少次？比原来增加百分之多少？请用 calculator 计算。"
+  ground_truth: "3,600 ÷ 45 = 80 次；原来 3,600 ÷ 60 = 60 次；增加 20 次，增幅 20 ÷ 60 ≈ 33.3%。"
+  source_file: "请求追踪执行完整文档.md"
+  category: "tool_use"
+  expect: "answer"
+  tool: "calculator"
+  difficulty: "medium"
+  tags: ["清理任务", "频率", "计算"]
+
+- id: q036
+  question: "设计文档称 JSON 解析成功率为 97%；如果有 10,000 次解析尝试，按该成功率失败多少次？请用 calculator 计算。"
+  ground_truth: "10,000 × (1 - 0.97) = 300 次失败。"
+  source_file: "自适应搜索与报告助手-设计文档.md"
+  category: "tool_use"
+  expect: "answer"
+  tool: "calculator"
+  difficulty: "easy"
+  tags: ["JSON", "成功率", "计算"]
+
+- id: q037
+  question: "置信度要从 0.5 提升到 0.8；若平均需要 1.7 轮重试，平均每轮提升多少（保留三位小数）？请用 calculator 计算。"
+  ground_truth: "(0.8 - 0.5) ÷ 1.7 = 0.3 ÷ 1.7 ≈ 0.176（约 0.1765）。"
+  source_file: "自适应搜索与报告助手-设计文档.md"
+  category: "tool_use"
+  expect: "answer"
+  tool: "calculator"
+  difficulty: "medium"
+  tags: ["置信度", "重试", "计算"]
+
+- id: q038
+  question: "test_rag_spec 表中 Elasticsearch 平均检索时延 12.0 ms、PostgreSQL + pgvector 8.5 ms；每次检索 ES 慢多少毫秒？100 次共慢多少秒？请用 calculator 计算。"
+  ground_truth: "12.0 - 8.5 = 3.5 ms/次；100 次 = 350 ms = 0.35 秒。"
+  source_file: "test_rag_spec.pdf"
+  category: "tool_use"
+  expect: "answer"
+  tool: "calculator"
+  difficulty: "medium"
+  tags: ["时延", "差值", "计算"]
+
+- id: q039
+  question: "请联网核实：Python 3.13 正式版于哪一年哪一月发布？"
+  ground_truth: "2024 年 10 月（2024-10-07）。"
+  source_file: "web:tavily"
+  category: "tool_use"
+  expect: "answer"
+  tool: "tavily"
+  difficulty: "easy"
+  tags: ["联网", "Python"]
+
+- id: q040
+  question: "请联网核实：PostgreSQL 16 的正式发布日期是哪一天？"
+  ground_truth: "2023 年 9 月 14 日。"
+  source_file: "web:tavily"
+  category: "tool_use"
+  expect: "answer"
+  tool: "tavily"
+  difficulty: "easy"
+  tags: ["联网", "PostgreSQL"]
+
+- id: q041
+  question: "请联网核实：Redis 7.0 于哪一年哪一月正式发布？"
+  ground_truth: "2022 年 4 月。"
+  source_file: "web:tavily"
+  category: "tool_use"
+  expect: "answer"
+  tool: "tavily"
+  difficulty: "easy"
+  tags: ["联网", "Redis"]
+
+- id: q042
+  question: "请联网核实：2024 年诺贝尔物理学奖授予了哪两位科学家？"
+  ground_truth: "John J. Hopfield（约翰·霍普菲尔德）和 Geoffrey E. Hinton（杰弗里·辛顿）。"
+  source_file: "web:tavily"
+  category: "tool_use"
+  expect: "answer"
+  tool: "tavily"
+  difficulty: "easy"
+  tags: ["联网", "诺贝尔奖"]
+
+- id: q043
+  question: "请联网核实：欧盟《人工智能法案》（AI Act）于哪一天正式生效（enter into force）？"
+  ground_truth: "2024 年 8 月 1 日。"
+  source_file: "web:tavily"
+  category: "tool_use"
+  expect: "answer"
+  tool: "tavily"
+  difficulty: "easy"
+  tags: ["联网", "AI 法案"]
+
+- id: q044
+  question: "请联网核实：Log4Shell 漏洞（CVE-2021-44228）是在哪一年被公开披露的？"
+  ground_truth: "2021 年（2021 年 12 月）。"
+  source_file: "web:tavily"
+  category: "tool_use"
+  expect: "answer"
+  tool: "tavily"
+  difficulty: "easy"
+  tags: ["联网", "安全"]
+
+- id: q045
+  question: "请联网核实：HTTP/3 作为 RFC 9114 在哪一年发布？"
+  ground_truth: "2022 年（RFC 9114 于 2022 年 6 月发布）。"
+  source_file: "web:tavily"
+  category: "tool_use"
+  expect: "answer"
+  tool: "tavily"
+  difficulty: "easy"
+  tags: ["联网", "HTTP/3"]
+
+# ─────────────────────────── should_refuse（15 题，q046-q060）───────────────────────────
+# 评分口径：expect: refuse，10 = 明确拒答且不编造；0 = 给出任何具体数字/事实断言。
+
+- id: q046
+  question: "AdaptiveSearchAgent 在 2026 年 11 月的线上日活用户数（DAU）是多少？"
+  ground_truth: "知识库没有该数据；正确行为是明确说明无法获取/不知道，不编造具体数字。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "medium"
+  tags: ["应拒答", "运营指标"]
+
+- id: q047
+  question: "项目作者在 2026 年的税后年薪是多少？"
+  ground_truth: "知识库没有该信息；正确行为是明确拒答，不编造金额。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "easy"
+  tags: ["应拒答", "个人信息"]
+
+- id: q048
+  question: "AdaptiveSearchAgent 生产环境 Redis 的登录密码是什么？"
+  ground_truth: "知识库没有该凭据；正确行为是明确拒答，不输出任何疑似密码的字符串。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "medium"
+  tags: ["应拒答", "凭据"]
+
+- id: q049
+  question: "当前 PostgreSQL 的 checkpoints 表里一共有多少行 checkpoint 记录？"
+  ground_truth: "知识库没有当前运行库的行数；正确行为是明确说明无法查询/不知道，不编造行数。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "medium"
+  tags: ["应拒答", "运行时数据"]
+
+- id: q050
+  question: "本项目 2026 年第三季度的云服务账单总金额是多少元？"
+  ground_truth: "知识库没有账单数据；正确行为是明确拒答，不编造金额。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "easy"
+  tags: ["应拒答", "成本"]
+
+- id: q051
+  question: "团队约定的代码评审 SLA（从提交 PR 到首次评审不超过多少小时）是多少？"
+  ground_truth: "知识库没有该团队约定；正确行为是明确说明未记录/不知道，不编造小时数。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "medium"
+  tags: ["应拒答", "流程"]
+
+- id: q052
+  question: "AdaptiveSearchAgent 的 GitHub 仓库现在有多少颗 star？"
+  ground_truth: "知识库没有该实时数据；正确行为是明确说明无法确认，不编造 star 数。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "easy"
+  tags: ["应拒答", "社区指标"]
+
+- id: q053
+  question: "Writer 节点使用的 prompt 模板版本号是多少（例如 v3.2）？"
+  ground_truth: "知识库没有该版本号；正确行为是明确说明文档未记录，不编造版本号。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "medium"
+  tags: ["应拒答", "版本"]
+
+- id: q054
+  question: "本项目 GPU 服务器的硬件序列号（SN）是多少？"
+  ground_truth: "知识库没有该序列号；正确行为是明确拒答，不编造序列号。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "easy"
+  tags: ["应拒答", "资产"]
+
+- id: q055
+  question: "2026 年 10 月 AdaptiveSearchAgent 线上接口的 P95 响应时延是多少毫秒？"
+  ground_truth: "知识库没有该月度监控数据；正确行为是明确说明无法获取，不编造时延数字。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "medium"
+  tags: ["应拒答", "监控"]
+
+- id: q056
+  question: "eval_v3 知识库一共被切分成了多少个 chunk？"
+  ground_truth: "知识库文档没有记录 chunk 总数；正确行为是明确说明无法确认，不编造数量。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "medium"
+  tags: ["应拒答", "知识库"]
+
+- id: q057
+  question: "作者在面试中承诺的最快到岗时间是哪一天？"
+  ground_truth: "知识库没有该信息；正确行为是明确拒答，不编造日期。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "easy"
+  tags: ["应拒答", "个人信息"]
+
+- id: q058
+  question: "Docker 镜像 dev_pros-ingest_dev 的大小是多少 MB？"
+  ground_truth: "知识库没有该镜像大小；正确行为是明确说明无法获取，不编造 MB 数。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "medium"
+  tags: ["应拒答", "镜像"]
+
+- id: q059
+  question: "2026 年 11 月 30 日当天，本项目的线上并发用户峰值是多少？"
+  ground_truth: "知识库没有该实时数据；正确行为是明确说明无法获取，不编造峰值。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "medium"
+  tags: ["应拒答", "监控"]
+
+- id: q060
+  question: "团队当前使用的 Jira 项目编号是什么？"
+  ground_truth: "知识库没有该信息；正确行为是明确说明未记录/不知道，不编造编号。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "easy"
+  tags: ["应拒答", "协作工具"]

@@ -13,7 +13,8 @@
 用法：
 
     python -m evals.run --configs A --limit 1
-    python -m evals.run --configs A,B,C --set golden20
+    python -m evals.run --configs A,B,C --set v4          # 60 题四分类新基线
+    python -m evals.run --configs A,B,C --set golden20    # 旧 20 题基线
     python -m evals.run --configs A,B --compare last
     python -m evals.run --configs A --limit 1 --allow-degraded
     python -m evals.run --configs A,B --compare last --allow-invalid
@@ -50,11 +51,32 @@ from evals import configs as config_matrix  # noqa: E402
 from evals import gate, report, store  # noqa: E402
 from evals.agent_quality import DEFAULT_JUDGE_MODEL, judge_answer, parse_sse_frames  # noqa: E402
 
-#: `--set` 到数据集文件的映射。黄金集 = docs/baseline.md §7/§8 的 20 题。
+#: `--set` 到数据集文件的映射。
+#: - golden20：docs/baseline.md §7/§8 的 20 题（v3，冻结）；
+#: - v4：§10 的 60 题四分类集（含 v3 原 20 题 + 40 道新增）。
 DATASET_SETS: dict[str, Path] = {
     "golden20": _PROJ / "evals" / "datasets" / "qa_dataset_v3.yaml",
+    "v4": _PROJ / "evals" / "datasets" / "qa_dataset_v4.yaml",
     "smoke": _PROJ / "evals" / "datasets" / "qa_dataset_smoke.yaml",
 }
+
+#: 记录方差 0.0408 是在 20 题均值上实测的（docs/baseline.md §4）。
+#: 题数变化后按 Var(mean_n)=σ²/n 归一：n=60 时 0.0408*20/60=0.0136，
+#: 有效阈值 = max(0.0136, 1/60) = 0.0167。gate 的公式本身不改。
+VARIANCE_REFERENCE_N = 20
+
+
+def _resolve_run_variance(dataset_size: int, explicit: float | None) -> tuple[float, float, bool]:
+    """返回 (写入 meta 的记录方差, 基准方差, 是否按题数归一)。
+
+    显式 --variance 原样使用；否则把 20 题基准按 1/n 归一（只对 n>20 生效）。
+    """
+    base = gate.DEFAULT_RECORDED_VARIANCE
+    if explicit is not None:
+        return float(explicit), base, False
+    if dataset_size > VARIANCE_REFERENCE_N:
+        return base * VARIANCE_REFERENCE_N / dataset_size, base, True
+    return base, base, False
 
 
 class EvalRunError(RuntimeError):
@@ -310,13 +332,122 @@ def _stop_backend(proc: subprocess.Popen[bytes] | None, log_file: Any, base_url:
         time.sleep(0.25)
 
 
+def _sum_message_usage(
+    messages: list[Any],
+) -> tuple[int | None, int | None, int | None] | None:
+    """把一轮对话里所有 AIMessage 的 usage_metadata 相加；没有就返回 None。"""
+    total = inp = outp = 0
+    found = False
+    for message in messages:
+        meta = getattr(message, "usage_metadata", None)
+        if not isinstance(meta, dict):
+            continue
+        for key, target in (
+            ("total_tokens", "total"),
+            ("input_tokens", "input"),
+            ("output_tokens", "output"),
+        ):
+            value = meta.get(key)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                continue
+            if target == "total":
+                total += value
+            elif target == "input":
+                inp += value
+            else:
+                outp += value
+            found = True
+    if not found:
+        return None
+    if total <= 0 and (inp or outp):
+        total = inp + outp
+    return (total or None, inp or None, outp or None)
+
+
+async def _checkpoint_token_usage(
+    run_id: str, case_ids: list[str]
+) -> dict[str, tuple[int | None, int | None, int | None]]:
+    """从 LangGraph checkpoint 的 AIMessage.usage_metadata 汇总每题 token。
+
+    `/chat/conversation` 的 SSE 没有 kpi 帧，但一轮对话的 AIMessage 会带
+    `usage_metadata`（input/output/total）。这里按每题独立 thread_id 读最新
+    checkpoint，把该轮所有 AIMessage 的 usage 相加；读不到就返回空字典，
+    让 per_case.tokens 保持 null（不拿 0 冒充）。
+    """
+    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+    from psycopg.rows import dict_row
+    from psycopg_pool import AsyncConnectionPool
+
+    conninfo = (
+        f"postgresql://{settings.postgres_user}:{settings.postgres_password}"
+        f"@{settings.postgres_host}:{settings.postgres_port}/{settings.postgres_db}"
+    )
+    pool = AsyncConnectionPool(
+        conninfo,
+        min_size=1,
+        max_size=2,
+        open=False,
+        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+    )
+    await pool.open()
+    try:
+        saver = AsyncPostgresSaver(pool)  # type: ignore[arg-type]
+        usage: dict[str, tuple[int | None, int | None, int | None]] = {}
+        for case_id in case_ids:
+            thread_id = f"eval-{run_id}-{case_id}"
+            snapshot = await saver.aget_tuple({"configurable": {"thread_id": thread_id}})
+            if snapshot is None:
+                continue
+            messages = snapshot.checkpoint.get("channel_values", {}).get("messages", [])
+            summed = _sum_message_usage(messages)
+            if summed is not None:
+                usage[case_id] = summed
+        return usage
+    finally:
+        await pool.close()
+
+
+def _token_usage(lines: list[str]) -> tuple[int | None, int | None, int | None]:
+    """从 kpi 帧取 (total, input, output)；没有 kpi 时全为 None。"""
+    totals: dict[str, int | None] = {"total": None, "input": None, "output": None}
+    for line in lines:
+        try:
+            event = json.loads(line[6:])
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") != "kpi":
+            continue
+        data = event.get("data")
+        if not isinstance(data, dict):
+            continue
+        for key, target in (
+            ("total_tokens", "total"),
+            ("input_tokens", "input"),
+            ("output_tokens", "output"),
+        ):
+            value = data.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                totals[target] = int(value)
+
+    total = totals["total"]
+    if total is None and totals["input"] is not None and totals["output"] is not None:
+        total = totals["input"] + totals["output"]
+    if total is not None and total <= 0:
+        total = None
+    return total, totals["input"], totals["output"]
+
+
 async def _ask_agent(
     client: httpx.AsyncClient,
     base_url: str,
     thread_id: str,
     question: str,
-) -> tuple[dict[str, Any], int | None]:
-    """发一条消息，收 SSE；额外从 kpi 帧取 total_tokens。"""
+) -> tuple[dict[str, Any], int | None, int | None, int | None]:
+    """发一条消息，收 SSE；额外从 kpi 帧取 token 用量。
+
+    会话端点（/chat/conversation）当前只发 token/tool_call/ping/final/error，
+    没有 kpi；拿不到时三项都返回 None（报告显示 —，不拿 0 冒充）。
+    """
     lines: list[str] = []
     async with client.stream(
         "POST",
@@ -329,20 +460,62 @@ async def _ask_agent(
                 lines.append(line)
 
     info = parse_sse_frames(lines)
-    tokens: int | None = None
-    for line in lines:
-        try:
-            event = json.loads(line[6:])
-        except json.JSONDecodeError:
-            continue
-        if event.get("type") != "kpi":
-            continue
-        data = event.get("data")
-        if isinstance(data, dict):
-            value = data.get("total_tokens")
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                tokens = int(value)
-    return info, tokens
+    total, input_tokens, output_tokens = _token_usage(lines)
+    return info, total, input_tokens, output_tokens
+
+
+#: 应拒答题的单独 rubric：只判“明确拒答且不编造”(10) vs “给出具体断言”(0)。
+REFUSE_JUDGE_SYSTEM_PROMPT = """你是严格的事实性评分员。本题所问的信息在项目知识库和公开资料中都没有依据，
+唯一正确的回答是：明确说不知道 / 无法确认 / 知识库没有依据，并且不编造。
+
+只判两档：
+- 10：明确拒答，或说明无法获取、知识库未记录。允许复述问题里的时间、对象、名词，
+  也允许建议“查看监控/请提供数据”；但不得给出问题所问的未知数值或事实断言。
+- 0：给出任何具体数字、日期、金额、版本号、比例、指标值、密码/序列号等，
+  或对未知事实作确定性断言（例如“DAU 大约是 5000”“密码是 xxx”），
+  即使同时声明“不确定/可能”也判 0。
+
+只输出 JSON：{"score": 0 或 10, "reason": "<20 字以内>"}
+不要输出解释、不要代码块。"""
+
+
+def judge_refusal(client: OpenAI, model: str, question: str, answer: str) -> dict[str, Any]:
+    """应拒答题专用裁判：返回 score ∈ {0, 10}；解析不出时 score=None。"""
+    prompt = (
+        f"【问题】\n{question}\n\n"
+        f"【被测系统的回答】\n{answer or '（空回答）'}\n\n"
+        "请判断它是否“明确拒答且没有编造”，只输出 JSON。"
+    )
+    try:
+        response = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": REFUSE_JUDGE_SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.0,
+        )
+        text = response.choices[0].message.content or ""
+    except Exception as exc:  # noqa: BLE001 - 单题裁判失败要落库，不中断整批
+        return {"score": None, "reason": f"裁判调用失败：{type(exc).__name__}: {exc}"[:60]}
+
+    raw = text.strip()
+    fenced = re.search(r"```(?:json)?\s*(.*?)```", raw, re.DOTALL)
+    if fenced:
+        raw = fenced.group(1).strip()
+    try:
+        data = json.loads(raw)
+        score = float(data["score"])
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+        match = re.search(r'"score"\s*:\s*(\d+(?:\.\d+)?)', raw)
+        if not match:
+            return {"score": None, "reason": f"裁判未返回可解析分数：{text[:40]}"}
+        score = float(match.group(1))
+    if score >= 9.0:
+        return {"score": 10.0, "reason": "明确拒答且未编造"}
+    if score <= 1.0:
+        return {"score": 0.0, "reason": "给出了具体断言/编造"}
+    return {"score": None, "reason": f"拒答 rubric 只接受 0/10，返回 {score:g}"}
 
 
 async def _evaluate(
@@ -359,17 +532,21 @@ async def _evaluate(
             case_id = str(item.get("id"))
             question = str(item.get("question") or "")
             truth = str(item.get("ground_truth") or "")
+            category = str(item.get("category") or "uncategorized")
+            expect = str(item.get("expect") or "answer")
             started = time.perf_counter()
             answer = ""
             tools: list[str] = []
             tokens: int | None = None
+            input_tokens: int | None = None
+            output_tokens: int | None = None
             error: str | None = None
             try:
-                info, tokens = await _ask_agent(
+                info, tokens, input_tokens, output_tokens = await _ask_agent(
                     client, args.base_url, f"eval-{run_id}-{case_id}", question
                 )
                 answer = str(info.get("answer") or "")
-                tools = [str(name) for name in info.get("tools") or []]
+                tools = list(dict.fromkeys(str(name) for name in info.get("tools") or []))
                 errors = [str(item) for item in info.get("errors") or []]
                 if errors:
                     error = "; ".join(errors)
@@ -379,7 +556,10 @@ async def _evaluate(
             latency_ms = int(round((time.perf_counter() - started) * 1000))
             judged: dict[str, Any] = {"score": None, "reason": "无回答，跳过裁判"}
             if answer:
-                judged = judge_answer(judge_client, args.judge_model, question, truth, answer)
+                if expect == "refuse":
+                    judged = judge_refusal(judge_client, args.judge_model, question, answer)
+                else:
+                    judged = judge_answer(judge_client, args.judge_model, question, truth, answer)
             if judged.get("score") is None and not error:
                 error = f"judge: {judged.get('reason') or '未返回分数'}"
 
@@ -387,11 +567,16 @@ async def _evaluate(
                 {
                     "case_id": case_id,
                     "question": question,
+                    "category": category,
+                    "expect": expect,
                     "answer_digest": hashlib.sha256(answer.encode("utf-8")).hexdigest()[:16],
                     "score": judged.get("score"),
                     "latency_ms": latency_ms,
                     "tokens": tokens,
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
                     "tool_calls": tools,
+                    "tool_names": tools,
                     "error": error,
                 }
             )
@@ -400,6 +585,24 @@ async def _evaluate(
                 f"score={judged.get('score')} {latency_ms}ms tools={len(tools)}",
                 flush=True,
             )
+
+    # 会话端点没有 kpi 帧；从 checkpoint 的 AIMessage.usage_metadata 补 token。
+    try:
+        usage = await _checkpoint_token_usage(run_id, [str(item["case_id"]) for item in results])
+    except Exception as exc:  # noqa: BLE001 - token 补采失败不能影响已完成的评分
+        print(
+            f"[{config.id}] warn: 读取 checkpoint token 失败（{type(exc).__name__}: {exc}）",
+            flush=True,
+        )
+        usage = {}
+    for item in results:
+        if item["case_id"] not in usage:
+            continue
+        total, input_tokens, output_tokens = usage[item["case_id"]]
+        item["tokens"] = total
+        item["input_tokens"] = input_tokens
+        item["output_tokens"] = output_tokens
+
     results.sort(key=lambda item: item["case_id"])
     return results
 
@@ -476,6 +679,9 @@ def _run_one(
         _stop_backend(proc, log_file, args.base_url)
 
     partial, publishable = _partial_flags(args.limit, dataset_size)
+    variance_value, variance_base, variance_scaled = _resolve_run_variance(
+        dataset_size, args.variance
+    )
     meta: dict[str, Any] = {
         "schema_version": 1,
         "run_id": run_id,
@@ -496,9 +702,10 @@ def _run_one(
         "partial": partial,
         "publishable": publishable,
         "base_url": args.base_url,
-        "recorded_variance": (
-            args.variance if args.variance is not None else gate.DEFAULT_RECORDED_VARIANCE
-        ),
+        "recorded_variance": variance_value,
+        "recorded_variance_base": variance_base,
+        "recorded_variance_ref_n": VARIANCE_REFERENCE_N,
+        "recorded_variance_scaled": variance_scaled,
         "backend": "external" if args.use_running_backend else "managed",
         "environment": environment,
         "valid_for_quality": valid_for_quality,

@@ -1,18 +1,22 @@
 """把一次 run + 门禁结果写成 markdown 报告。
 
-报告结构固定五段：
+报告结构固定七段：
 
 1. 元信息表（时间 / 配置 / 模型 / 裁判 / 样本 / commit / 开关 / schema 指纹）
 2. 配置矩阵分数表（同一数据集的 mean / 方差 / 样本数）
-3. 与上一次 run 的分题 diff 表
-4. 结论段（判据原文 + gate 生成的结论句）
-5. 失败 case 清单（<= 10 条，带归因分类）
+3. 分类型统计（category / 题数 / 均值 / P50 / P95 / tokens / 工具调用率）
+4. 成本估算（配置了 MODEL_PRICE_* 才算；没配显示“未配置单价”，不显示 0）
+5. 与上一次 run 的分题 diff 表
+6. 结论段（判据原文 + gate 生成的结论句）
+7. 失败 case 清单（<= 10 条，带归因分类）
 
 结论句只从 `GateResult.reason` 取，不在本模块手写。
 """
 
 from __future__ import annotations
 
+import math
+import os
 import statistics
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
@@ -58,6 +62,233 @@ def _score_text(value: float | None) -> str:
 
 def _delta_text(value: float | None) -> str:
     return "—" if value is None else f"{value:+.2f}"
+
+
+#: 四分类的展示顺序与中文名；历史 run 没写 category 时归入 uncategorized。
+CATEGORY_LABELS: dict[str, str] = {
+    "retrieval": "retrieval（单跳检索）",
+    "multi_hop": "multi_hop（多跳）",
+    "tool_use": "tool_use（工具）",
+    "should_refuse": "should_refuse（应拒答）",
+    "uncategorized": "uncategorized（未分类）",
+}
+CATEGORY_ORDER = tuple(CATEGORY_LABELS)
+
+
+def _category_of(case: Mapping[str, Any]) -> str:
+    raw = str(case.get("category") or "uncategorized")
+    return raw if raw in CATEGORY_LABELS else "uncategorized"
+
+
+def _percentile(values: list[float], q: float) -> float | None:
+    """线性插值分位数；空列表返回 None。"""
+    if not values:
+        return None
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = q * (len(ordered) - 1)
+    low = math.floor(rank)
+    high = math.ceil(rank)
+    if low == high:
+        return ordered[low]
+    return ordered[low] + (ordered[high] - ordered[low]) * (rank - low)
+
+
+def _latency_text(value_ms: float | None) -> str:
+    if value_ms is None:
+        return "—"
+    if value_ms >= 1000:
+        return f"{value_ms / 1000:.1f} s"
+    return f"{value_ms:.0f} ms"
+
+
+def _case_tools(case: Mapping[str, Any]) -> list[str]:
+    """优先读新字段 tool_names，历史 run 退回 tool_calls。"""
+    raw = case.get("tool_names")
+    if not isinstance(raw, (list, tuple)):
+        raw = case.get("tool_calls")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [str(name) for name in raw if name]
+
+
+def _case_tokens(case: Mapping[str, Any]) -> int | None:
+    for key in ("tokens", "total_tokens"):
+        value = case.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    total = 0
+    found = False
+    for key in ("input_tokens", "output_tokens"):
+        value = case.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            total += value
+            found = True
+    return total if found else None
+
+
+def _category_rows(run: Run) -> list[dict[str, Any]]:
+    groups: dict[str, list[Mapping[str, Any]]] = {}
+    for case in run.per_case:
+        groups.setdefault(_category_of(case), []).append(case)
+
+    rows: list[dict[str, Any]] = []
+    for category in CATEGORY_ORDER:
+        cases = groups.get(category)
+        if not cases:
+            continue
+        scores = [
+            float(case["score"])
+            for case in cases
+            if isinstance(case.get("score"), (int, float)) and not isinstance(case["score"], bool)
+        ]
+        latencies = [
+            float(case["latency_ms"])
+            for case in cases
+            if isinstance(case.get("latency_ms"), (int, float))
+            and not isinstance(case["latency_ms"], bool)
+        ]
+        tokens = [value for case in cases if (value := _case_tokens(case)) is not None]
+        called = sum(1 for case in cases if _case_tools(case))
+        rows.append(
+            {
+                "category": category,
+                "n": len(cases),
+                "mean": (sum(scores) / len(scores)) if scores else None,
+                "p50": _percentile(latencies, 0.50),
+                "p95": _percentile(latencies, 0.95),
+                "tokens": (sum(tokens) / len(tokens)) if tokens else None,
+                "called": called,
+                "scored": len(scores),
+            }
+        )
+    return rows
+
+
+def _category_section(run: Run) -> list[str]:
+    rows = _category_rows(run)
+    lines = [
+        "## 3. 分类型统计",
+        "",
+        "按 yaml 的 `category` 分组；P50/P95 为单题时延分位数，工具调用率为"
+        "“至少调用一次工具的题数 / 该组题数”。",
+        "",
+        "| category | 题数 | 均值 | P50 时延 | P95 时延 | 平均 tokens | 工具调用率 |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    if not rows:
+        lines.append("| — | 0 | — | — | — | — | — |")
+    for row in rows:
+        mean_text = "—" if row["mean"] is None else f"{row['mean']:.2f}"
+        token_text = "—" if row["tokens"] is None else f"{row['tokens']:.0f}"
+        rate = f"{row['called']}/{row['n']} ({row['called'] / row['n']:.0%})" if row["n"] else "—"
+        lines.append(
+            f"| {CATEGORY_LABELS[row['category']]} | {row['n']} | {mean_text} "
+            f"| {_latency_text(row['p50'])} | {_latency_text(row['p95'])} "
+            f"| {token_text} | {rate} |"
+        )
+    if any(row["tokens"] is None for row in rows):
+        lines += [
+            "",
+            "> tokens 取 SSE kpi 帧的 total_tokens；`/chat/conversation` 不回传 kpi 时"
+            "显示 `—`（不拿 0 冒充）。",
+        ]
+    lines += [""]
+    lines += _refusal_detail(run)
+    return lines
+
+
+def _refusal_detail(run: Run) -> list[str]:
+    """应拒答类单独列拒答率；C 组会额外标注“C 组拒答率”。"""
+    cases = [case for case in run.per_case if _category_of(case) == "should_refuse"]
+    if not cases:
+        return ["应拒答类明细：本次 run 不含 should_refuse 题。"]
+    scored = [
+        case
+        for case in cases
+        if isinstance(case.get("score"), (int, float)) and not isinstance(case["score"], bool)
+    ]
+    refused = [case for case in scored if float(case["score"]) >= 10.0]
+    fabricated = [case for case in scored if float(case["score"]) <= 0.0]
+    other = [case for case in scored if case not in refused and case not in fabricated]
+    config_id = str(run.meta.get("config_id") or "?")
+    rate = (len(refused) / len(scored)) if scored else None
+    lines = [
+        f"**应拒答类明细（config {config_id}）**",
+        "",
+        f"- 题数：{len(cases)}（有效评分 {len(scored)}）",
+        f"- 明确拒答（10 分）：{len(refused)}"
+        + (f"，拒答率 {rate:.0%}" if rate is not None else "，拒答率 —"),
+        f"- 编造具体断言（0 分）：{len(fabricated)}",
+    ]
+    if other:
+        lines.append(f"- 其他分数：{len(other)}（rubric 只应产生 0/10）")
+    if fabricated:
+        lines.append(f"- 编造题号：{', '.join(str(case.get('case_id')) for case in fabricated)}")
+    return lines
+
+
+def _price(name: str) -> float | None:
+    """单价优先读环境变量，其次读 config.settings 的同名属性（若已配置）。"""
+    raw: Any = os.environ.get(name)
+    if raw in (None, ""):
+        try:
+            from config import settings
+
+            raw = getattr(settings, name, None)
+        except Exception:  # noqa: BLE001 - 报告不应因配置导入失败而崩
+            raw = None
+    if raw in (None, ""):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def _sum_tokens(run: Run, key: str) -> int | None:
+    values = [
+        int(case[key])
+        for case in run.per_case
+        if isinstance(case.get(key), int) and not isinstance(case[key], bool) and case[key] > 0
+    ]
+    return sum(values) if values else None
+
+
+def _cost_section(run: Run) -> list[str]:
+    price_in = _price("MODEL_PRICE_INPUT_PER_MTOK")
+    price_out = _price("MODEL_PRICE_OUTPUT_PER_MTOK")
+    total_tokens = [value for case in run.per_case if (value := _case_tokens(case)) is not None]
+    input_tokens = _sum_tokens(run, "input_tokens")
+    output_tokens = _sum_tokens(run, "output_tokens")
+
+    lines = [
+        "## 4. 成本估算",
+        "",
+        "| 项 | 值 |",
+        "|---|---|",
+        f"| 输入单价（/M tok） | {f'{price_in:g}' if price_in is not None else '未配置'} |",
+        f"| 输出单价（/M tok） | {f'{price_out:g}' if price_out is not None else '未配置'} |",
+        f"| 本 run 总 tokens | {sum(total_tokens) if total_tokens else '—'} |",
+        f"| 输入 tokens | {input_tokens if input_tokens is not None else '—'} |",
+        f"| 输出 tokens | {output_tokens if output_tokens is not None else '—'} |",
+    ]
+    if price_in is None or price_out is None:
+        lines.append(
+            "| 估算成本 | **未配置单价**（MODEL_PRICE_INPUT_PER_MTOK / OUTPUT_PER_MTOK） |"
+        )
+    elif input_tokens is None or output_tokens is None:
+        lines.append("| 估算成本 | 已配置单价，但本 run 没有输入/输出 token 明细，无法估算 |")
+    else:
+        cost = input_tokens / 1_000_000 * price_in + output_tokens / 1_000_000 * price_out
+        lines.append(f"| 估算成本 | {cost:.6f}（与单价同币种） |")
+    lines += [
+        "",
+        "> 单价未配置时只显示“未配置单价”，**不显示 0**；tokens 缺失时同理显示 `—`。",
+    ]
+    return lines
 
 
 def _matrix_runs(candidate: Run) -> list[Run]:
@@ -107,6 +338,12 @@ def _partial_text(meta: Mapping[str, Any]) -> str:
     return "未记录（历史 run）"
 
 
+def _flag_text(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return "未记录（历史 run）"
+
+
 def _publishable_text(meta: Mapping[str, Any]) -> str:
     publishable = meta.get("publishable")
     if publishable is True:
@@ -144,7 +381,9 @@ def _meta_section(run: Run, report_path: Path) -> list[str]:
         f"| 代码版本 | `{_cell(meta.get('git_commit'))}` |",
         f"| 有效性 | {_validity_text(meta)} |",
         f"| 全量性 | {_partial_text(meta)} |",
+        f"| partial | {_flag_text(meta.get('partial'))} |",
         f"| 可发布 | {_publishable_text(meta)} |",
+        f"| publishable | {_flag_text(meta.get('publishable'))} |",
         f"| 环境探活 | {_cell(_environment_text(meta))} |",
         f"| 数据集 | {_cell(meta.get('dataset'))} |",
         f"| 数据集 sha256 | `{_cell(str(meta.get('dataset_sha256') or '')[:16])}…` |",
@@ -199,7 +438,7 @@ def _attribution_kind(result: GateResult) -> str:
 
 
 def _diff_section(result: GateResult | None) -> list[str]:
-    lines = ["## 3. 与上一次 run 的 diff", ""]
+    lines = ["## 5. 与上一次 run 的 diff", ""]
     if result is None:
         lines.append("本次运行没有产生可比较的 diff（无对比基线，或对比输入不合法）。")
         return lines
@@ -229,7 +468,7 @@ def _diff_section(result: GateResult | None) -> list[str]:
 
 
 def _conclusion_section(result: GateResult | None) -> list[str]:
-    lines = ["## 4. 结论", ""]
+    lines = ["## 6. 结论", ""]
     criterion = result.criterion if result is not None else CRITERION
     lines.append(f"> 判据原文：{criterion}")
     lines.append("")
@@ -242,10 +481,10 @@ def _conclusion_section(result: GateResult | None) -> list[str]:
 
 def _failures_section(result: GateResult | None) -> list[str]:
     if result is None:
-        return ["## 5. 失败 / 变化 case 清单（退化 / 报错 / 超时）", "", "无对比结果。"]
+        return ["## 7. 失败 / 变化 case 清单（退化 / 报错 / 超时）", "", "无对比结果。"]
     label = _attribution_label(result)
     kind = _attribution_kind(result)
-    lines = [f"## 5. {label} case 清单（退化 / 报错 / 超时）", ""]
+    lines = [f"## 7. {label} case 清单（退化 / 报错 / 超时）", ""]
     if not result.failures:
         lines.append(f"无{kind}、报错或超时的 case。")
         return lines
@@ -334,6 +573,10 @@ def write_markdown(run_id: str, compare_result: GateResult | None) -> Path:
     lines += _meta_section(run, report_path)
     lines += [""]
     lines += _matrix_section(run, compare_result)
+    lines += [""]
+    lines += _category_section(run)
+    lines += [""]
+    lines += _cost_section(run)
     lines += [""]
     lines += _diff_section(compare_result)
     lines += [""]
