@@ -10,6 +10,12 @@
 
 `cost` 读 G5 账本快照；`ENABLE_TOOL_POLICY` 关闭时恒为 0（账本本来就不记）。
 口径是**会话累计**（账本 `snapshot()` 的返回值，不是本轮增量），与 T9-5 费用归因一致。
+
+计量分裂成两条互不干扰的口径（span attrs 的 `cost` 契约冻结，**不改**）：
+
+- span attrs `cost`：仍是 G5 账本口径，只记工具费用；
+- `agent_cost_yuan_total`：账本增量 + 按 `tokens_in/out × MODEL_PRICE_*_PER_MTOK`
+  估算的模型费用；单价未配置（均为 0）时不估算、不写 0 元，只 warning 一次。
 """
 
 from __future__ import annotations
@@ -48,6 +54,32 @@ def _cost_delta(session_id: str, cumulative: float) -> float:
     return delta
 
 
+# 单价未配置的告警只在进程内打一次，避免每轮刷日志
+_PRICE_WARNED = False
+
+
+def _estimate_model_cost(tokens_in: int, tokens_out: int) -> float:
+    """按配置单价估算本轮模型费用（元）；未配置单价时返回 0 且只 warning 一次。
+
+    口径：``(tokens_in × MODEL_PRICE_INPUT_PER_MTOK + tokens_out ×
+    MODEL_PRICE_OUTPUT_PER_MTOK) / 1e6``（单价按百万 token 计）。
+    两个单价都为 0 表示"未配置"：不按 token 估算，也不往
+    ``agent_cost_yuan_total`` 写 0 元，只 warning 一次。
+    """
+    global _PRICE_WARNED
+    price_in = float(settings.MODEL_PRICE_INPUT_PER_MTOK or 0.0)
+    price_out = float(settings.MODEL_PRICE_OUTPUT_PER_MTOK or 0.0)
+    if price_in <= 0 and price_out <= 0:
+        if (tokens_in or tokens_out) and not _PRICE_WARNED:
+            logger.warning(
+                "未配置模型单价（MODEL_PRICE_INPUT_PER_MTOK / MODEL_PRICE_OUTPUT_PER_MTOK 均为 0）："
+                "agent_cost_yuan_total 只累加工具账本费用，不按 token 估算"
+            )
+            _PRICE_WARNED = True
+        return 0.0
+    return (tokens_in * price_in + tokens_out * price_out) / 1_000_000
+
+
 def _observe_turn_usage(session_id: str, attrs: dict[str, Any]) -> None:
     """上报本轮 token 与费用增量；字段缺失记 0，绝不因埋点打断收尾。"""
     if not settings.ENABLE_METRICS:
@@ -59,7 +91,11 @@ def _observe_turn_usage(session_id: str, attrs: dict[str, Any]) -> None:
     except (TypeError, ValueError) as exc:
         logger.debug("turn 用量字段无法解析，本轮按 0 记录：%s", exc)
         tokens_in, tokens_out, cumulative = 0, 0, 0.0
-    observe_usage(tokens_in, tokens_out, _cost_delta(session_id, cumulative) if cumulative else 0.0)
+    tool_cost = _cost_delta(session_id, cumulative) if cumulative else 0.0
+    model_cost = _estimate_model_cost(tokens_in, tokens_out)
+    # 单价未配置且本轮没有工具费用时 cost 恒为 0.0，observe_usage 内部按假值跳过，
+    # 不会往 agent_cost_yuan_total 写 0 元。
+    observe_usage(tokens_in, tokens_out, tool_cost + model_cost)
 
 
 async def _ledger_cost(session_id: str) -> float:

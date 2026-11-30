@@ -62,7 +62,12 @@ TOKENS: Counter = Counter(
 )
 COST: Counter = Counter(
     "agent_cost_yuan_total",
-    "累计费用（元）；按 turn 增量累加",
+    "累计费用（元）；按 turn 增量累加（工具账本增量 + token×单价估算）",
+)
+MODEL_FALLBACKS: Counter = Counter(
+    "agent_model_fallbacks_total",
+    "模型降级次数（reason=timeout/server_error/empty；from/to 为 provider 枚举）",
+    ("from_provider", "to_provider", "reason"),
 )
 REQUEST_DURATION: Histogram = Histogram(
     "agent_request_duration_seconds",
@@ -107,6 +112,23 @@ def observe_usage(tokens_in: int, tokens_out: int, cost: float) -> None:
         COST.inc(cost)
 
 
+#: 允许的降级原因（有限枚举，C1；未知取值直接丢弃，避免脏标签产生新时间序列）
+FALLBACK_REASONS = frozenset({"timeout", "server_error", "empty"})
+
+
+def observe_model_fallback(from_provider: str, to_provider: str, reason: str) -> None:
+    """记一次模型降级；``reason`` 三选一，``from/to`` 是 provider 配置值（有限集合）。"""
+    if not settings.ENABLE_METRICS:
+        return
+    if reason not in FALLBACK_REASONS:
+        return
+    MODEL_FALLBACKS.labels(
+        from_provider=from_provider,
+        to_provider=to_provider,
+        reason=reason,
+    ).inc()
+
+
 def observe_error(kind: str) -> None:
     """记一次错误；``kind`` 用四类错误枚举（transient/llm_recoverable/user_fixable/fatal）。"""
     if not settings.ENABLE_METRICS:
@@ -123,12 +145,15 @@ __all__ = [
     "APPROVALS",
     "COST",
     "ERRORS",
+    "FALLBACK_REASONS",
+    "MODEL_FALLBACKS",
     "REQUEST_DURATION",
     "REQUESTS",
     "TOKENS",
     "TOOL_DECISIONS",
     "observe_approval",
     "observe_error",
+    "observe_model_fallback",
     "observe_request",
     "observe_tool_decision",
     "observe_usage",

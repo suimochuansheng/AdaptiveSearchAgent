@@ -37,6 +37,7 @@ from src.tools.calculator import calculate_math
 from src.tools.offload import read_offload, shrink_tool_message  # noqa: F401 - 保持既有导出
 from src.tools.rag import search_knowledge  # noqa: F401 - 保持既有导出
 from src.tools.search import search_tavily  # noqa: F401 - 保持既有导出
+from src.utils.llm_factory import ainvoke_with_failover, get_llm, resolve_primary_provider
 from src.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -279,6 +280,49 @@ def _route_after_tools(state: ConversationState) -> str:
     return "agent"
 
 
+def _build_fallback_model(tools: Any, primary_provider: str) -> Any | None:
+    """构造备援模型（与主模型绑同一套工具）；开关关闭或主备同名时返回 None。
+
+    关闭时零构造：不 new 模型对象、不产生任何副作用。
+    """
+    if not settings.MODEL_FALLBACK_ENABLED:
+        return None
+    if primary_provider == settings.MODEL_FALLBACK_PROVIDER:
+        # 主备同名：failover 无意义（换 provider 才是降级的前提）
+        return None
+    return get_llm(
+        llm_provider=settings.MODEL_FALLBACK_PROVIDER,
+        temperature=0,
+        num_ctx=settings.ollama_num_ctx,
+        ollama_cls=ChatOllama,
+    ).bind_tools(tools)
+
+
+async def _ainvoke_agent_model(
+    model: Any,
+    messages: Any,
+    *,
+    fallback_model: Any | None,
+    primary_provider: str,
+) -> Any:
+    """主循环的单次模型调用（模型接入层唯一的调用点）。
+
+    开关关闭时就是一次 ``await model.ainvoke(messages)``——与改造前逐字节一致，
+    不包 try/except、不设超时、不建备援；开启时才走 failover：
+    超时 / 5xx / 空响应 → 切 ``MODEL_FALLBACK_PROVIDER`` 重试一次，再失败上抛原始异常。
+    """
+    if not settings.MODEL_FALLBACK_ENABLED:
+        return await model.ainvoke(messages)
+    return await ainvoke_with_failover(
+        model,
+        messages,
+        fallback_llm=fallback_model,
+        from_provider=primary_provider,
+        to_provider=settings.MODEL_FALLBACK_PROVIDER,
+        timeout_seconds=settings.MODEL_CALL_TIMEOUT_SECONDS,
+    )
+
+
 def build_conversation_graph(checkpointer: BaseCheckpointSaver | None = None):
     """构建会话式 Agent 主循环（agent ⇄ tools 循环 + 条件边终止）。
 
@@ -288,13 +332,16 @@ def build_conversation_graph(checkpointer: BaseCheckpointSaver | None = None):
     """
     # 每次建图都读当前注册表：MCP 工具热注册后重建图即可见（T9-3）
     tools = current_tools()
-    model = ChatOllama(
-        model=settings.ollama_model_name,
-        base_url=settings.ollama_base_url,
+    # 模型接入层：get_llm 是唯一构造点；num_ctx 显式钉住窗口（见 chat 预算分层）。
+    # ollama_cls 是既有测试注入点（tests/ 通过 monkeypatch cg.ChatOllama 注入假模型）。
+    primary_provider = resolve_primary_provider()
+    model = get_llm(
         temperature=0,
-        # 显式钉住窗口：不设时由 Ollama 模型默认值决定，阶段 B 的预算分层就没有锚点
         num_ctx=settings.ollama_num_ctx,
+        ollama_cls=ChatOllama,
     ).bind_tools(tools)
+    # failover 关闭时不起备援模型（零构造、零副作用）；主备同名时也没必要建
+    fallback_model = _build_fallback_model(tools, primary_provider)
 
     async def agent_node(state: ConversationState, config: RunnableConfig) -> dict:
         # 每轮重新注入稳定区（system），旧轮次压成摘要，最近轮次保留原文
@@ -322,7 +369,12 @@ def build_conversation_graph(checkpointer: BaseCheckpointSaver | None = None):
             summary_budget=settings.context_summary_budget,
             enabled=settings.context_management_enabled,
         )
-        response = await model.ainvoke(built.messages)
+        response = await _ainvoke_agent_model(
+            model,
+            built.messages,
+            fallback_model=fallback_model,
+            primary_provider=primary_provider,
+        )
 
         # 每轮进入模型推理时清掉上一轮的工具结局，字段语义固定为"本轮"
         update: dict = {"messages": [response], "last_tool_outcome": None}

@@ -57,6 +57,50 @@
 它负责实例化适配器并注入。当前文件尚不存在，`composition-root-only` 规则见
 `docs/pending.md` P2。
 
+## 模型接入层
+
+主循环只有一个模型构造点和一个调用点：`src/utils/llm_factory.py` 的 `get_llm()`（构造）
+与 `src/conversation_graph.py` 的 `_ainvoke_agent_model()`（调用）。
+
+**provider 抽象**：provider 是 `ollama` / `deepseek` 两值枚举。`get_llm` 的解析顺序是
+显式参数 -> `config["configurable"]["llm_provider"]` -> 开关开启时的 `MODEL_PRIMARY_PROVIDER`
+-> 默认 `ollama`。构造出的模型统一 `.bind_tools(tools)`，工具绑定与 provider 无关。
+
+**failover（`MODEL_FALLBACK_ENABLED`，默认关闭）**：
+
+| 项 | 口径 |
+|---|---|
+| 触发条件 | 调用超时（`MODEL_CALL_TIMEOUT_SECONDS`，默认 60s）/ HTTP 5xx / 空响应（content 为空且无 tool_calls） |
+| 连接级失败 | 拒绝连接、建连失败、协议中断（`httpx.TransportError` 与 openai 的 `APIConnectionError` 一类）按 `timeout` 归类：语义都是"在该 provider 上等不到可用响应" |
+| 行为 | 主 provider 失败 -> 切 `MODEL_FALLBACK_PROVIDER` 重试**一次**；仍失败 -> 向上抛原始异常（不吞、不返回空答案） |
+| 不降级 | 4xx（401/403/404/429 等）属于请求本身有问题，换 provider 也救不回来，原样抛 |
+| 关闭时 | 一次普通 `ainvoke`：不建备援模型、不设超时、无 try/except 包装，与改造前逐字节一致 |
+| 可观测 | 每次降级记 `agent_model_fallbacks_total{from_provider,to_provider,reason}`（reason 三选一：timeout / server_error / empty）+ 一条 warning 日志；**不写 span attrs**（trace-span 契约白名单冻结） |
+
+**两处备援的边界（现状，刻意不合并）**：
+
+| 位置 | 走什么 | 行为 |
+|---|---|---|
+| 主循环 `agent_node` | 本节的新 failover 链（`_ainvoke_agent_model` -> `ainvoke_with_failover`） | 开关控制；单次 failover，不重试 |
+| `deep_research` 子图（writer / evaluator / 画像抽取） | 既有 `src/utils/llm_utils.py` 的 `llm_call_with_fallback` | 主 provider 重试 `llm_max_retries` 次后切 deepseek |
+
+合并计划：把子图也切到统一入口——本次不做，因为会动 writer / evaluator 的 token 计数契约。
+
+**计费口径**：
+
+- `agent_cost_yuan_total` = 工具账本增量 + 模型估算费用；
+- 模型估算 = `(tokens_in × MODEL_PRICE_INPUT_PER_MTOK + tokens_out × MODEL_PRICE_OUTPUT_PER_MTOK) / 1e6`（元）；
+- 两个单价都为 0 = 未配置：不估算、不往 counter 写 0 元，只 warning 一次；
+- span attrs 的 `cost` 保持账本口径（只记工具费用），契约不变。
+
+**已知边界**：
+
+- 只做**单次** failover（失败一次换一次 provider），不做多模型路由打分 / 负载均衡；
+- 默认关闭；关闭时整条链退化为一次普通调用，无降级计数；
+- 主备同名（`MODEL_PRIMARY_PROVIDER == MODEL_FALLBACK_PROVIDER`）时 failover 无意义，
+  按普通调用处理，不建备援模型；
+- 子图仍走 `llm_utils` 的老链：两套备援并存是过渡态，见上表。
+
 ## 已知缺陷
 
 - `AgentRuntime.resume` 端口不含审批凭据，P0 只能保证"经 HTTP 路由进入"这一条路径安全（绕过路由直接调端口时，凭据校验不在端口契约内）。

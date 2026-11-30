@@ -279,6 +279,21 @@ class Settings(BaseSettings):
     # 关闭时埋点直接 return（零累加），/metrics 返回 404。
     ENABLE_METRICS: bool = True
 
+    # ── 模型接入层：failover + 按单价估算成本 ──
+    # 默认关闭：关闭时主循环 agent_node 仍是一次 model.ainvoke，
+    # 不新增 try/except、不建备援模型、不产生 agent_model_fallbacks_total。
+    MODEL_FALLBACK_ENABLED: bool = False
+    # 主 provider 与备 provider（取值 ollama / deepseek）。
+    # 两者相同时 failover 无意义：调用方按"一次普通调用"处理，只 warning 一次。
+    MODEL_PRIMARY_PROVIDER: str = "ollama"
+    MODEL_FALLBACK_PROVIDER: str = "deepseek"
+    # 单次模型调用的超时（秒）：只有 failover 开启时才生效（关闭 = 不改变既有超时语义）
+    MODEL_CALL_TIMEOUT_SECONDS: float = 60.0
+    # 估算单价（元 / 百万 token）；两者都为 0 表示"未配置单价"，
+    # 此时不按 token 估算费用、不往 agent_cost_yuan_total 写 0，只 warning 一次。
+    MODEL_PRICE_INPUT_PER_MTOK: float = 0.0
+    MODEL_PRICE_OUTPUT_PER_MTOK: float = 0.0
+
 
 # 全局单例，项目各处从此导入
 settings = Settings()
