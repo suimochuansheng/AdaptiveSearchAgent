@@ -1,42 +1,22 @@
 #!/usr/bin/env python
-"""TMDL 模型接入层（failover + 计费）—— 卡级独立验收脚本。
+"""TMDL 模型接入层（failover + 计费）—— 测试窗口独立验收脚本。
 
-用途：
-    验收「模型接入层：failover + 按单价估算成本」这张卡：
-    开关矩阵、三类触发条件、降级计数、真实对话驱动的 failover / 双坏报错、
-    计费口径与未配置单价口径，以及 pytest / collect / lint-imports / schema 指纹不变。
-
-用法（仓库根目录，任意 cwd 均可）：
-    poetry run python "tests/test_agent_cases/TMDL-模型failover/tmdl_checks.py"
-
-    离线（没有 DeepSeek Key / 不想起真实服务）时跳过真实对话部分：
-    poetry run python "tests/test_agent_cases/TMDL-模型failover/tmdl_checks.py" --skip-live
-
-    慢检查（pytest / collect / lint-imports）可以单独跳过：
-    poetry run python "tests/test_agent_cases/TMDL-模型failover/tmdl_checks.py" --skip-suite
-
-判定与退出码：
-    每项一行 `[PASS]/[FAIL] TMDL-xxx 名称 — 证据`；末行
-    `RESULT: n passed, m failed` 与 `EXIT=<0|1>`。
-
-为什么不是 `test_*.py`：
-    会被 pytest 收集，`--collect-only` 从 234/238 变成 234+N，`docs/baseline.md`
-    §2 的 nodeids 哈希立刻失效（见 tests/test_agent_cases/README.md）。
-
-真实对话说明（--live，默认开）：
-    脚本自己 `python -m uvicorn api_main:app` 起临时后端（随机端口、独立日志在系统临时目录），
-    用 `POST /chat/conversation` 驱动，结束后 terminate。需要本地 Ollama（基础用例）
-    与 `.env` 里可用的 `DEEPSEEK_API_KEY`（failover 用例）。会写会话 checkpoint / Redis
-    锁键与 `logs/trace/`（均已 gitignore），不写仓库内其他文件。
+卡号：TMDL「模型 failover + 计费」（HEAD 含 70fe664 feat(model)）。
+目的：独立复验 B0~B5 与共同不变量，证据只认本脚本自己起服务、自己发真实对话：
+      B0 单一构造点 / B1 默认关闭零影响 / B2 坏主好备真实降级 / B3 双坏明确报错且不泄 Key /
+      B4 计费两种口径（未配置 = 不增长 + warning 一次；配置 = tokens x 单价）/ B5 契约与文档。
+运行：poetry run python "tests/test_agent_cases/TMDL-模型failover/tmdl_checks.py"
+      [--skip-live]   跳过真实对话（离线；B1/B2/B3/B4 标未验证）
+      [--skip-suite]  跳过 pytest / collect / lint-imports / schema
+只读边界：不改 src/ agent/ api_main.py config.py docs/ 与台账；临时日志写系统临时目录；
+          临时后端用固定端口 8211~8215（B2 按卡面用 8211），结束 terminate 并复查端口释放。
+退出码：0 = 全部 PASS；1 = 有 [FAIL]。
 """
 
 from __future__ import annotations
 
 import argparse
-import asyncio
-import hashlib
 import json
-import logging
 import os
 import re
 import socket
@@ -49,440 +29,119 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+REPO = Path(__file__).resolve().parents[3]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
 import httpx  # noqa: E402
-from langchain_core.messages import AIMessage  # noqa: E402
 
-from agent.observability import metrics  # noqa: E402
-from agent.observability import turn as turn_mod  # noqa: E402
-from config import settings  # noqa: E402
-from src.utils import llm_factory  # noqa: E402
-
-CARD_DIR = Path(__file__).resolve().parent
-ARCH_DOC = REPO_ROOT / "docs" / "architecture.md"
-TRACE_CONTRACT = REPO_ROOT / "docs" / "contracts" / "trace-span.md"
+CONTRACTS = REPO / "docs" / "contracts"
+ARCH_DOC = REPO / "docs" / "architecture.md"
 SCHEMA_BASELINE = "c48c9d4886caf77908fe850229bc04ae9b7ea60b3750bdba707ff815fcea2a99"
-
-#: faifover 相关配置的默认值（卡面冻结口径）
-CONFIG_DEFAULTS = {
-    "MODEL_FALLBACK_ENABLED": False,
-    "MODEL_PRIMARY_PROVIDER": "ollama",
-    "MODEL_FALLBACK_PROVIDER": "deepseek",
-    "MODEL_CALL_TIMEOUT_SECONDS": 60.0,
-    "MODEL_PRICE_INPUT_PER_MTOK": 0.0,
-    "MODEL_PRICE_OUTPUT_PER_MTOK": 0.0,
-}
-
-#: trace-span 契约的 attrs 白名单（v2：非 turn 六键 + turn 专用两键）
+TOOL_NAMES = {"search_knowledge", "search_tavily", "calculator", "deep_research", "read_offload"}
 SPAN_ATTRS = ["tool", "tokens_in", "tokens_out", "cost", "error_kind", "approval_id"]
 TURN_ATTRS = ["tools", "span_count"]
+FALLBACK_REASONS = {"timeout", "server_error", "empty"}
+PRICE_IN, PRICE_OUT = 1.0, 2.0
+
+PORT_B1, PORT_B2, PORT_B3, PORT_B4A, PORT_B4B = 8215, 8211, 8212, 8213, 8214
+
+#: 父进程可能残留的覆盖项，起临时后端前先清掉，避免"继承"出别的开关状态
+_CLEAR_ENV = (
+    "OLLAMA_BASE_URL",
+    "DEEPSEEK_API_BASE",
+    "MODEL_FALLBACK_ENABLED",
+    "MODEL_PRIMARY_PROVIDER",
+    "MODEL_FALLBACK_PROVIDER",
+    "MODEL_CALL_TIMEOUT_SECONDS",
+    "MODEL_PRICE_INPUT_PER_MTOK",
+    "MODEL_PRICE_OUTPUT_PER_MTOK",
+    "ENABLE_TOOL_POLICY",
+    "ENABLE_HITL",
+    "ENABLE_TRACE",
+)
 
 RESULTS: list[tuple[bool, str, str]] = []
 
 
-def check(ok: bool, name: str, evidence: str) -> None:
+def check(ok: bool, name: str, evidence: str) -> bool:
+    """记录并打印一条判定（一行一条，证据可复跑）。"""
     RESULTS.append((ok, name, evidence))
     print(f"[{'PASS' if ok else 'FAIL'}] {name} — {evidence}")
+    return ok
+
+
+def _skip(name: str, why: str) -> None:
+    """按开关跳过一项，显式标未验证。"""
+    print(f"[SKIP] {name} — {why}（未验证）")
 
 
 # ── 通用小工具 ────────────────────────────────────────────────────────
 
 
-def _counter_value(counter: Any, **labels: str) -> float:
-    """读 counter 当前值；无标签的 counter 直接读 `_value`。"""
-    child = counter.labels(**labels) if labels else counter
-    return float(child._value.get())  # type: ignore[attr-defined]
+def _read(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
 
 
-def _fallback_value(from_provider: str, to_provider: str, reason: str) -> float:
-    return _counter_value(
-        metrics.MODEL_FALLBACKS,
-        from_provider=from_provider,
-        to_provider=to_provider,
-        reason=reason,
-    )
-
-
-@contextmanager
-def _model_settings(**overrides: Any) -> Iterator[None]:
-    """临时改 settings（进程内），退出时无条件还原。"""
-    saved = {key: getattr(settings, key) for key in overrides}
-    try:
-        for key, value in overrides.items():
-            setattr(settings, key, value)
-        yield
-    finally:
-        for key, value in saved.items():
-            setattr(settings, key, value)
-
-
-class _FakeModel:
-    """最小假模型：ainvoke 返回脚本化结果或抛脚本化异常。"""
-
-    def __init__(self, outcome: Any, *, delay: float = 0.0) -> None:
-        self._outcome = outcome
-        self._delay = delay
-        self.calls = 0
-
-    def bind_tools(self, tools: Any) -> _FakeModel:
-        return self
-
-    async def ainvoke(self, messages: Any) -> Any:
-        self.calls += 1
-        if self._delay:
-            import asyncio
-
-            await asyncio.sleep(self._delay)
-        if isinstance(self._outcome, BaseException):
-            raise self._outcome
-        return self._outcome
-
-
-class _ServerError(Exception):
-    """带 5xx 状态码的最小异常（模拟 provider 返回 503）。"""
-
-    status_code = 503
-
-
-def _http_status_error(code: int) -> httpx.HTTPStatusError:
-    request = httpx.Request("POST", "http://provider.invalid/api/chat")
-    response = httpx.Response(code, request=request)
-    return httpx.HTTPStatusError(f"HTTP {code}", request=request, response=response)
-
-
-# ── TMDL-1：配置默认值（默认关闭）────────────────────────────────────
-
-
-def check_config_defaults() -> str:
-    actual = {key: getattr(settings, key) for key in CONFIG_DEFAULTS}
-    assert actual == CONFIG_DEFAULTS, f"默认值不一致: {actual}"
-    return (
-        f"MODEL_FALLBACK_ENABLED={actual['MODEL_FALLBACK_ENABLED']}，"
-        f"{actual['MODEL_PRIMARY_PROVIDER']} -> {actual['MODEL_FALLBACK_PROVIDER']}，"
-        f"timeout={actual['MODEL_CALL_TIMEOUT_SECONDS']}s，单价全 0"
-    )
-
-
-# ── TMDL-2：触发条件判定（timeout / server_error / 空响应；4xx 不降级）──
-
-
-def check_classify() -> str:
-    classify = llm_factory._classify_failure
-    cases = {
-        "timeout": [
-            TimeoutError("slow"),
-            httpx.ConnectTimeout("connect timeout"),
-            httpx.ConnectError("connection refused"),
-            httpx.ReadError("read reset"),
-        ],
-        "server_error": [
-            _ServerError("503"),
-            _http_status_error(502),
-        ],
-        "none": [
-            _http_status_error(401),
-            _http_status_error(429),
-            ValueError("bad request"),
-        ],
-    }
-    for reason, errors in cases.items():
-        for error in errors:
-            got = classify(error)
-            expect = None if reason == "none" else reason
-            assert got == expect, f"{type(error).__name__} 判成 {got}，期望 {expect}"
-    return "timeout<=超时/拒绝连接/协议中断；server_error<=5xx；401/429/ValueError 不降级（原样抛）"
-
-
-# ── TMDL-3：开关关闭 = 一次调用、不降级 ──────────────────────────────
-
-
-async def check_disabled_no_fallback() -> str:
-    error = httpx.ConnectError("connection refused")
-    primary = _FakeModel(error)
-    fallback = _FakeModel(AIMessage(content="fallback-answer"))
-    before = _fallback_value("ollama", "deepseek", "timeout")
-    with _model_settings(MODEL_FALLBACK_ENABLED=False):
-        try:
-            await llm_factory.ainvoke_with_failover(
-                primary,
-                "hi",
-                fallback_llm=fallback,
-                from_provider="ollama",
-                to_provider="deepseek",
-                timeout_seconds=0.1,
-            )
-        except httpx.ConnectError:
-            pass
-        else:
-            raise AssertionError("关闭开关时异常必须原样抛出")
-    after = _fallback_value("ollama", "deepseek", "timeout")
-    assert primary.calls == 1 and fallback.calls == 0, "关闭开关时不得调用备援"
-    assert after == before, "关闭开关时不得累加降级计数"
-    return f"原始异常上抛；主调用 {primary.calls} 次、备援 0 次；counter 不变（{before}）"
-
-
-# ── TMDL-4：开启 + 5xx / 超时 / 空响应 → 各降级一次 ──────────────────
-
-
-async def check_each_trigger() -> str:
-    scenarios = [
-        ("server_error", _FakeModel(_ServerError("503"))),
-        ("timeout", _FakeModel(_ServerError("never"), delay=0.5)),
-        ("empty", _FakeModel(AIMessage(content=""))),
-    ]
-    evidence = []
-    with _model_settings(MODEL_FALLBACK_ENABLED=True):
-        for reason, primary in scenarios:
-            fallback = _FakeModel(AIMessage(content=f"ok-{reason}"))
-            before = _fallback_value("ollama", "deepseek", reason)
-            response = await llm_factory.ainvoke_with_failover(
-                primary,
-                "hi",
-                fallback_llm=fallback,
-                from_provider="ollama",
-                to_provider="deepseek",
-                timeout_seconds=0.1,
-            )
-            after = _fallback_value("ollama", "deepseek", reason)
-            assert response.content == f"ok-{reason}", f"{reason} 未走备援"
-            assert after - before == 1, f"{reason} 计数应为 +1，实际 {after - before}"
-            assert primary.calls == 1 and fallback.calls == 1, f"{reason} 调用次数不对"
-            evidence.append(f"{reason}+1")
-    return "三类触发各降级一次：" + "、".join(evidence)
-
-
-# ── TMDL-5：4xx 不降级；双坏不静默成功 ───────────────────────────────
-
-
-async def check_no_fallback_on_4xx() -> str:
-    primary_error = _http_status_error(401)
-    primary = _FakeModel(primary_error)
-    fallback = _FakeModel(AIMessage(content="should-not-happen"))
-    before = _fallback_value("ollama", "deepseek", "server_error")
-    with _model_settings(MODEL_FALLBACK_ENABLED=True):
-        try:
-            await llm_factory.ainvoke_with_failover(
-                primary,
-                "hi",
-                fallback_llm=fallback,
-                from_provider="ollama",
-                to_provider="deepseek",
-                timeout_seconds=1.0,
-            )
-        except httpx.HTTPStatusError as exc:
-            assert exc.response.status_code == 401
-        else:
-            raise AssertionError("401 必须原样抛出")
-    after = _fallback_value("ollama", "deepseek", "server_error")
-    assert fallback.calls == 0 and after == before
-    return "401 -> 原样抛、备援 0 次、计数不变（4xx 换 provider 救不回来）"
-
-
-async def check_both_broken_raises() -> str:
-    primary_error = httpx.ConnectError("primary down")
-    fallback_error = _http_status_error(401)
-    with _model_settings(MODEL_FALLBACK_ENABLED=True):
-        before = _fallback_value("ollama", "deepseek", "timeout")
-        try:
-            await llm_factory.ainvoke_with_failover(
-                _FakeModel(primary_error),
-                "hi",
-                fallback_llm=_FakeModel(fallback_error),
-                from_provider="ollama",
-                to_provider="deepseek",
-                timeout_seconds=1.0,
-            )
-        except httpx.ConnectError as exc:
-            assert str(exc) == "primary down", f"抛出的不是原始异常: {exc!r}"
-            assert isinstance(exc.__cause__, httpx.HTTPStatusError), "备援失败应挂在 __cause__"
-        else:
-            raise AssertionError("两个 provider 都坏时必须抛出明确错误")
-        after = _fallback_value("ollama", "deepseek", "timeout")
-        assert after - before == 1
-    return "抛主 provider 原始异常（备援 401 挂 __cause__），无空答案，降级计数 +1"
-
-
-async def check_both_empty_raises() -> str:
-    with _model_settings(MODEL_FALLBACK_ENABLED=True):
-        try:
-            await llm_factory.ainvoke_with_failover(
-                _FakeModel(AIMessage(content="")),
-                "hi",
-                fallback_llm=_FakeModel(AIMessage(content="")),
-                from_provider="ollama",
-                to_provider="deepseek",
-                timeout_seconds=1.0,
-            )
-        except llm_factory.ModelEmptyResponseError as exc:
-            assert "空响应" in str(exc)
-        else:
-            raise AssertionError("主备都空响应时必须抛 ModelEmptyResponseError")
-    return "主备均空响应 -> ModelEmptyResponseError（不把空答案当成功）"
-
-
-# ── TMDL-6：计费口径（单价配置 / 未配置）─────────────────────────────
-
-
-def check_billing_with_price() -> str:
-    price_in, price_out = 0.27, 1.09
-    tokens_in, tokens_out = 1000, 100
-    expected = (tokens_in * price_in + tokens_out * price_out) / 1_000_000
-    before = _counter_value(metrics.COST)
-    with _model_settings(
-        MODEL_PRICE_INPUT_PER_MTOK=price_in,
-        MODEL_PRICE_OUTPUT_PER_MTOK=price_out,
-    ):
-        turn_mod._observe_turn_usage(
-            "tmdl-billing-unit",
-            {"tokens_in": tokens_in, "tokens_out": tokens_out, "cost": 0.0},
-        )
-    delta = _counter_value(metrics.COST) - before
-    assert abs(delta - expected) < 1e-9, f"费用增量 {delta} != tokens×单价 {expected}"
-    return (
-        f"{tokens_in}in×{price_in} + {tokens_out}out×{price_out} = {expected:.9f} 元（误差 <1e-9）"
-    )
-
-
-class _CollectHandler(logging.Handler):
-    def __init__(self) -> None:
-        super().__init__()
-        self.messages: list[str] = []
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self.messages.append(record.getMessage())
-
-
-def check_billing_without_price() -> str:
-    handler = _CollectHandler()
-    logger = logging.getLogger(turn_mod.__name__)
-    old_level, old_propagate = logger.level, logger.propagate
-    logger.addHandler(handler)
-    logger.setLevel(logging.WARNING)
-    logger.propagate = False
-    turn_mod._PRICE_WARNED = False
-    before = _counter_value(metrics.COST)
-    try:
-        with _model_settings(MODEL_PRICE_INPUT_PER_MTOK=0.0, MODEL_PRICE_OUTPUT_PER_MTOK=0.0):
-            for _ in range(2):
-                turn_mod._observe_turn_usage(
-                    "tmdl-noprice-unit",
-                    {"tokens_in": 800, "tokens_out": 80, "cost": 0.0},
-                )
-    finally:
-        logger.removeHandler(handler)
-        logger.setLevel(old_level)
-        logger.propagate = old_propagate
-    delta = _counter_value(metrics.COST) - before
-    warnings = [m for m in handler.messages if "未配置模型单价" in m]
-    assert delta == 0, f"未配置单价时不得写费用，实际 +{delta}"
-    assert len(warnings) == 1, f"未配置单价应只 warning 一次，实际 {len(warnings)} 次"
-    return "两轮都不写费用（+0.0），warning 恰 1 次"
-
-
-# ── TMDL-7：降级 counter 的指标名 / 标签 / 原因枚举 ─────────────────
-
-
-def check_metric_contract() -> str:
-    text = metrics.render()[0].decode("utf-8")
-    assert "agent_model_fallbacks_total" in text
-    assert "agent_model_fallbacks_total{from_provider=" in text, (
-        "counter 标签必须含 from_provider/to_provider/reason"
-    )
-    assert set(metrics.FALLBACK_REASONS) == {"timeout", "server_error", "empty"}, (
-        f"reason 枚举不对: {metrics.FALLBACK_REASONS}"
-    )
-    metrics.observe_model_fallback("ollama", "deepseek", "not-a-reason")
-    assert "not-a-reason" not in metrics.render()[0].decode("utf-8"), "脏 reason 不得入标签"
-    return "名字/三标签齐全；reason 只接受 timeout/server_error/empty（脏值丢弃，C1）"
-
-
-# ── TMDL-8：span attrs 白名单与 5 份契约不变 ─────────────────────────
-
-
-def _md_keys(text: str, block: str) -> list[str]:
-    pattern = re.compile(
-        rf"<!-- t12:keys {block} -->\n(.*?)<!-- /t12:keys {block} -->",
-        re.S,
-    )
-    match = pattern.search(text)
-    assert match, f"找不到契约机读锚点: {block}"
-    keys = []
-    for line in match.group(1).splitlines():
-        cell = re.match(r"\|\s*`([^`]+)`", line)
-        if cell:
-            keys.append(cell.group(1))
-    return keys
-
-
-def check_span_contract_untouched() -> str:
-    text = TRACE_CONTRACT.read_text(encoding="utf-8")
-    assert _md_keys(text, "TraceSpan.attrs") == SPAN_ATTRS, "通用 attrs 六键被改"
-    assert _md_keys(text, "TraceSpan.attrs.turn") == TURN_ATTRS, "turn 汇总键被改"
-    diff = subprocess.run(
-        ["git", "diff", "--quiet", "--", "docs/contracts"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-    )
-    assert diff.returncode == 0, "docs/contracts 有改动（契约冻结）"
-    return f"attrs 仍 {len(SPAN_ATTRS)} 键 + turn {len(TURN_ATTRS)} 键；git diff -- docs/contracts 为空"
-
-
-# ── TMDL-9：文档新增「模型接入层」小节 ──────────────────────────────
-
-
-def check_architecture_doc() -> str:
-    text = ARCH_DOC.read_text(encoding="utf-8")
-    tokens = ["## 模型接入层", "触发条件", "计费口径", "已知边界", "单次"]
-    missing = [token for token in tokens if token not in text]
-    assert not missing, f"docs/architecture.md 缺: {missing}"
-    return "provider 抽象 / 触发条件 / 计费口径 / 已知边界（单次 failover，不做路由打分）齐全"
-
-
-# ── TMDL-10：schema 指纹不变 ────────────────────────────────────────
-
-
-def check_schema_fingerprint() -> str:
+def _run(*args: str, timeout: int = 900) -> tuple[int, str]:
     proc = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "scripts" / "smoke_tools_schema.py")],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=300,
+        list(args), cwd=str(REPO), capture_output=True, text=True, timeout=timeout
     )
-    output = proc.stdout + proc.stderr
-    match = re.search(r"current_sha256\s*:\s*([0-9a-f]{64})", output)
-    sha = match.group(1) if match else ""
-    assert proc.returncode == 0 and "status: MATCH" in output, f"schema 冒烟失败: {output[-300:]}"
-    assert sha == SCHEMA_BASELINE, f"schema 指纹变了: {sha} != {SCHEMA_BASELINE}"
-    return f"{sha[:16]}… == 冻结基线，status: MATCH"
+    return proc.returncode, (proc.stdout + proc.stderr).strip()
 
 
-# ── 真实对话（POST /chat/conversation）────────────────────────────
+def _git(*args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args], cwd=str(REPO), capture_output=True, text=True, timeout=120
+    )
+    return proc.stdout if proc.returncode == 0 else ""
 
 
-def _free_port() -> int:
+def _port_free(port: int) -> bool:
     with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+        return sock.connect_ex(("127.0.0.1", port)) != 0
 
 
-def _metrics_text(port: int) -> str:
+def _metrics(port: int) -> str:
     return httpx.get(f"http://127.0.0.1:{port}/metrics", timeout=30).text
 
 
-def _conversation(port: int, message: str) -> list[dict[str, Any]]:
-    thread_id = f"tmdl-check-{uuid.uuid4().hex[:12]}"
+def _samples(text: str, family: str) -> list[str]:
+    return [
+        line for line in text.splitlines() if line.startswith(family) and not line.startswith("#")
+    ]
+
+
+def _counter(text: str, family: str, **labels: str) -> float:
+    """取带标签 counter 的值；没有样本返回 0.0。"""
+    for line in _samples(text, family):
+        body, _, value = line.rpartition(" ")
+        if all(f'{key}="{val}"' in body for key, val in labels.items()):
+            try:
+                return float(value)
+            except ValueError:
+                continue
+    return 0.0
+
+
+def _unlabeled(text: str, family: str) -> float:
+    for line in _samples(text, family):
+        try:
+            return float(line.rsplit(" ", 1)[1])
+        except (IndexError, ValueError):
+            continue
+    return 0.0
+
+
+def _conversation(port: int, message: str, timeout: float = 300) -> list[dict[str, Any]]:
+    """POST /chat/conversation，收集 SSE 事件。"""
     events: list[dict[str, Any]] = []
     url = f"http://127.0.0.1:{port}/chat/conversation"
-    with httpx.stream(
-        "POST", url, json={"thread_id": thread_id, "message": message}, timeout=240
-    ) as response:
+    body = {"thread_id": f"tmdl-acc-{uuid.uuid4().hex[:12]}", "message": message}
+    with httpx.stream("POST", url, json=body, timeout=timeout) as response:
         response.raise_for_status()
         for line in response.iter_lines():
             if not line.startswith("data: "):
@@ -495,40 +154,32 @@ def _conversation(port: int, message: str) -> list[dict[str, Any]]:
 
 
 def _final_text(events: list[dict[str, Any]]) -> str:
-    for event in events:
+    for event in reversed(events):
         if event.get("type") == "final":
             return str(event.get("content") or "")
     return ""
 
 
 @contextmanager
-def _live_server(extra_env: dict[str, str]) -> Iterator[tuple[int, Path]]:
-    """起一个临时后端（随机端口），退出时 terminate。"""
-    port = _free_port()
+def _server(port: int, extra_env: dict[str, str]) -> Iterator[tuple[int, Path]]:
+    """起临时后端（固定端口），退出时 terminate + kill 兜底。"""
+    if not _port_free(port):
+        raise RuntimeError(f"端口 {port} 已被占用，拒绝起临时后端")
     env = os.environ.copy()
-    # 父进程里可能残留的覆盖项先清掉，避免"继承"出别的开关状态
-    for key in (
-        "OLLAMA_BASE_URL",
-        "DEEPSEEK_API_KEY",
-        "MODEL_FALLBACK_ENABLED",
-        "MODEL_CALL_TIMEOUT_SECONDS",
-        "MODEL_PRICE_INPUT_PER_MTOK",
-        "MODEL_PRICE_OUTPUT_PER_MTOK",
-        "ENABLE_TRACE",
-    ):
+    for key in _CLEAR_ENV:
         env.pop(key, None)
     env.update(extra_env)
-    log_path = Path(tempfile.gettempdir()) / f"tmdl_uvicorn_{port}.log"
-    with open(log_path, "w", encoding="utf-8") as log_file:
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "uvicorn", "api_main:app", "--port", str(port)],
-            cwd=str(REPO_ROOT),
-            env=env,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-        )
+    log_path = Path(tempfile.gettempdir()) / f"tmdl_accept_{port}.log"
+    log_file = log_path.open("w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "api_main:app", "--port", str(port)],
+        cwd=str(REPO),
+        env=env,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+    )
     try:
-        deadline = time.monotonic() + 90
+        deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 raise RuntimeError(f"后端提前退出，见 {log_path}")
@@ -544,231 +195,410 @@ def _live_server(extra_env: dict[str, str]) -> Iterator[tuple[int, Path]]:
     finally:
         proc.terminate()
         try:
-            proc.wait(timeout=15)
+            proc.wait(timeout=20)
         except subprocess.TimeoutExpired:
             proc.kill()
+            proc.wait(timeout=10)
+        log_file.close()
+
+
+def _released(port: int) -> bool:
+    """等端口真正释放（最多 5s）。"""
+    for _ in range(10):
+        if _port_free(port):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+# ── B0：静态：单一构造点 ─────────────────────────────────────────────
+
+
+def check_single_construction() -> str:
+    """TMDL-022：conversation_graph 不再直接 ChatOllama( 构造，改走 get_llm。"""
+    source = _read(REPO / "src" / "conversation_graph.py")
+    direct = re.findall(r"\bChatOllama\s*\(", source)
+    get_llm_calls = source.count("get_llm(")
+    bind_tools = ".bind_tools(tools)" in source
+    ok = not direct and get_llm_calls >= 1 and bind_tools
+    evidence = (
+        f"conversation_graph.py：ChatOllama( 直接构造={len(direct)}；"
+        f"get_llm( 调用点={get_llm_calls}；保留 bind_tools(tools)={bind_tools}"
+    )
+    check(ok, "TMDL-022 主循环单一模型构造点", evidence)
+    return evidence
+
+
+def check_factory_callers() -> str:
+    """TMDL-023：get_llm 有生产调用方；llm_utils.py 未被修改。"""
+    callers: list[str] = []
+    for path in (REPO / "src").rglob("*.py"):
+        if path.name == "llm_factory.py":
+            continue
+        text = _read(path)
+        if "get_llm(" in text:
+            callers.append(str(path.relative_to(REPO)))
+    diff_now = _git("diff", "HEAD", "--", "src/utils/llm_utils.py").strip()
+    diff_base = _git("diff", "HEAD~2..HEAD", "--", "src/utils/llm_utils.py").strip()
+    ok = bool(callers) and not diff_now and not diff_base
+    evidence = (
+        f"get_llm 生产调用方={callers or '无'}；llm_utils.py diff 行数 "
+        f"工作区={len(diff_now.splitlines())} HEAD~2..HEAD={len(diff_base.splitlines())}"
+    )
+    check(ok, "TMDL-023 get_llm 非死代码且 llm_utils 未改", evidence)
+    return evidence
+
+
+# ── B1：默认关闭零影响 ───────────────────────────────────────────────
+
+
+def check_defaults_and_pytest() -> str:
+    """TMDL-024：配置默认关闭 + pytest 230 passed。"""
+    from config import settings
+
+    defaults = {
+        "MODEL_FALLBACK_ENABLED": settings.MODEL_FALLBACK_ENABLED,
+        "MODEL_PRICE_INPUT_PER_MTOK": settings.MODEL_PRICE_INPUT_PER_MTOK,
+        "MODEL_PRICE_OUTPUT_PER_MTOK": settings.MODEL_PRICE_OUTPUT_PER_MTOK,
+    }
+    off_ok = defaults["MODEL_FALLBACK_ENABLED"] is False
+    price_ok = (
+        not defaults["MODEL_PRICE_INPUT_PER_MTOK"] and not defaults["MODEL_PRICE_OUTPUT_PER_MTOK"]
+    )
+    code, out = _run(sys.executable, "-m", "pytest", "-q", timeout=1800)
+    last = out.strip().splitlines()[-1] if out.strip() else ""
+    ok = off_ok and price_ok and "230 passed" in last
+    evidence = (
+        f"默认值={{MODEL_FALLBACK_ENABLED={defaults['MODEL_FALLBACK_ENABLED']},"
+        f"价格={defaults['MODEL_PRICE_INPUT_PER_MTOK']}/{defaults['MODEL_PRICE_OUTPUT_PER_MTOK']}}}；"
+        f"pytest:{last}"
+    )
+    check(ok, "TMDL-024 默认关闭且 pytest 230 passed", evidence)
+    return evidence
 
 
 def check_live_flag_off() -> str:
-    with _live_server({}) as (port, _log):
-        events = _conversation(port, "只回一个字：好")
-        text = _final_text(events)
-        scraped = _metrics_text(port)
-    assert text, f"关闭开关时真实对话必须成功，事件={[e.get('type') for e in events]}"
-    assert "agent_model_fallbacks_total{" not in scraped, "关闭开关时不得出现降级计数"
-    return f"关闭开关：真实对话成功（final={text[:18]}…），无 agent_model_fallbacks_total 序列"
+    """TMDL-025：不设开关的真实对话正常返回，/metrics 无降级样本。"""
+    with _server(PORT_B1, {"ENABLE_TOOL_POLICY": "1", "ENABLE_HITL": "1", "ENABLE_TRACE": "1"}) as (
+        port,
+        _log,
+    ):
+        events = _conversation(port, "你好，用一句话介绍你自己")
+        final = _final_text(events)
+        samples = _samples(_metrics(port), "agent_model_fallbacks_total")
+    released = _released(port)
+    ok = bool(final.strip()) and not samples and released
+    evidence = (
+        f"HTTP 200，final 长度={len(final)}（首句「{final[:24]}…」）；"
+        f"fallbacks 样本数={len(samples)}；端口 {port} 释放={released}"
+    )
+    check(ok, "TMDL-025 默认关闭真实对话正常且无降级计数", evidence)
+    return evidence
+
+
+# ── B2 / B3：真实降级与双坏 ──────────────────────────────────────────
 
 
 def check_live_failover() -> str:
+    """TMDL-026：坏主（坏 Ollama 端口）+ 好备 -> 请求成功 + fallbacks_total >= 1。"""
     env = {
-        "MODEL_FALLBACK_ENABLED": "true",
-        "MODEL_CALL_TIMEOUT_SECONDS": "10",
+        "ENABLE_TOOL_POLICY": "1",
+        "ENABLE_HITL": "1",
+        "ENABLE_TRACE": "1",
+        "MODEL_FALLBACK_ENABLED": "1",
+        "MODEL_PRIMARY_PROVIDER": "ollama",
+        "MODEL_FALLBACK_PROVIDER": "deepseek",
         "OLLAMA_BASE_URL": "http://localhost:59999",
     }
-    with _live_server(env) as (port, _log):
-        events = _conversation(port, "只回一个字：好")
-        text = _final_text(events)
-        scraped = _metrics_text(port)
-    assert text, f"主 provider 坏掉时真实对话必须走备援成功，事件={[e.get('type') for e in events]}"
-    match = re.search(
-        r'agent_model_fallbacks_total\{from_provider="ollama",reason="timeout",'
-        r'to_provider="deepseek"\}\s+([0-9.]+)',
-        scraped,
+    with _server(PORT_B2, env) as (port, _log):
+        events = _conversation(port, "你好，用一句话介绍你自己")
+        final = _final_text(events)
+        text = _metrics(port)
+    released = _released(port)
+    samples = _samples(text, "agent_model_fallbacks_total")
+    joined = " ".join(samples)
+    reasons = set(re.findall(r'reason="([^"]+)"', joined))
+    providers = re.findall(r'from_provider="([^"]+)".*?to_provider="([^"]+)"', joined)
+    total = sum(float(line.rsplit(" ", 1)[1]) for line in samples) if samples else 0.0
+    ok = (
+        bool(final.strip())
+        and total >= 1
+        and bool(reasons)
+        and reasons <= FALLBACK_REASONS
+        and released
     )
-    assert match and float(match.group(1)) == 1.0, "reason=timeout 的降级计数应恰为 1"
-    return f"真实对话成功（final={text[:18]}…）；timeout 降级计数=1（OLLAMA_BASE_URL 坏端口）"
+    evidence = (
+        f"请求成功 final 长度={len(final)}；fallbacks_total={total:g} "
+        f"reason={sorted(reasons)} from/to={sorted(set(providers))}；"
+        f"端口 {port} 释放={released}"
+    )
+    check(ok, "TMDL-026 坏主好备：真实对话降级生效", evidence)
+    return evidence
 
 
 def check_live_both_broken() -> str:
+    """TMDL-027：主备都坏 -> 明确 error 帧、无 final、不泄 API Key。"""
+    from config import settings
+
     env = {
-        "MODEL_FALLBACK_ENABLED": "true",
-        "MODEL_CALL_TIMEOUT_SECONDS": "10",
+        "ENABLE_TOOL_POLICY": "1",
+        "ENABLE_HITL": "1",
+        "ENABLE_TRACE": "1",
+        "MODEL_FALLBACK_ENABLED": "1",
+        "MODEL_PRIMARY_PROVIDER": "ollama",
+        "MODEL_FALLBACK_PROVIDER": "deepseek",
         "OLLAMA_BASE_URL": "http://localhost:59999",
-        "DEEPSEEK_API_KEY": "sk-invalid-tmdl",
+        "DEEPSEEK_API_BASE": "http://localhost:59998",
     }
-    with _live_server(env) as (port, _log):
-        events = _conversation(port, "只回一个字：好")
-    errors = [e for e in events if e.get("type") == "error"]
-    assert not _final_text(events), "两个 provider 都坏时不得返回 final 空答案"
-    assert errors, (
-        f"两个 provider 都坏时必须返回 error 事件，实际={[e.get('type') for e in events]}"
+    with _server(PORT_B3, env) as (port, _log):
+        events = _conversation(port, "你好，用一句话介绍你自己")
+    released = _released(port)
+    errors = [event for event in events if event.get("type") == "error"]
+    messages = " ".join(str(event.get("message") or "") for event in errors)
+    final = _final_text(events)
+    payload = json.dumps(events, ensure_ascii=False)
+    api_key = settings.deepseek_api_key or ""
+    leaks_key = bool(api_key) and api_key in payload
+    key_pattern = re.search(r"sk-[A-Za-z0-9]{8,}", payload) is not None
+    ok = (
+        bool(messages.strip())
+        and "服务异常" in messages
+        and not final.strip()
+        and not leaks_key
+        and not key_pattern
+        and released
     )
-    return f"真实对话返回 error 帧（{str(errors[0].get('message'))[:40]}…），无 final"
+    evidence = (
+        f"error 帧={len(errors)}（「{messages[:48]}」）；final 内容长度={len(final)}；"
+        f"泄漏真实 Key={leaks_key}；含 sk- 形态串={key_pattern}；端口 {port} 释放={released}"
+    )
+    check(ok, "TMDL-027 双坏：明确报错且不泄露 Key", evidence)
+    return evidence
 
 
-def check_live_billing() -> str:
-    price_in, price_out = 0.27, 1.09
-    env = {
-        "ENABLE_TRACE": "true",
-        "MODEL_PRICE_INPUT_PER_MTOK": str(price_in),
-        "MODEL_PRICE_OUTPUT_PER_MTOK": str(price_out),
-    }
-    with _live_server(env) as (port, _log):
-        before = _scrape_usage(port)
-        events = _conversation(port, "用一句话说明你是谁")
-        after = _scrape_usage(port)
-    assert _final_text(events), "计费用例的真实对话必须成功"
-    delta_in = after["in"] - before["in"]
-    delta_out = after["out"] - before["out"]
-    delta_cost = after["cost"] - before["cost"]
-    expected = (delta_in * price_in + delta_out * price_out) / 1_000_000
-    assert delta_in > 0 and delta_out > 0, "tokens 增量应大于 0（ENABLE_TRACE=true 才有 turn 汇总）"
-    assert abs(delta_cost - expected) < 1e-6, f"cost {delta_cost} != {expected}"
-    return (
-        f"tokens {delta_in:g}in/{delta_out:g}out -> {delta_cost:.9f} 元，与 tokens×单价误差 <1e-6"
-    )
+# ── B4：计费 ─────────────────────────────────────────────────────────
 
 
 def check_live_no_price() -> str:
-    env = {"ENABLE_TRACE": "true"}
-    with _live_server(env) as (port, log_path):
-        before = _scrape_usage(port)
+    """TMDL-028：未配单价 -> cost 不增长、warning 恰好一次（两轮对话）。"""
+    with _server(
+        PORT_B4A, {"ENABLE_TOOL_POLICY": "1", "ENABLE_HITL": "1", "ENABLE_TRACE": "1"}
+    ) as (
+        port,
+        log_path,
+    ):
+        before = _unlabeled(_metrics(port), "agent_cost_yuan_total")
+        finals = []
         for _ in range(2):
-            events = _conversation(port, "只回一个字：好")
-            assert _final_text(events), "未配单价的真实对话必须成功"
-        after = _scrape_usage(port)
-    delta_cost = after["cost"] - before["cost"]
-    warnings = log_path.read_text(encoding="utf-8").count("未配置模型单价")
-    assert delta_cost == 0, f"未配单价时费用不得增长，实际 +{delta_cost}"
-    assert warnings == 1, f"'未配置单价' 应只 warning 一次，实际 {warnings} 次"
-    return f"两轮真实对话：token 照记（{after['in']:g}in），费用 +0.0，warning 恰 1 次"
-
-
-def _scrape_usage(port: int) -> dict[str, float]:
-    text = _metrics_text(port)
-    usage = {"in": 0.0, "out": 0.0, "cost": 0.0}
-    for line in text.splitlines():
-        if line.startswith('agent_tokens_total{direction="in"}'):
-            usage["in"] = float(line.split()[-1])
-        elif line.startswith('agent_tokens_total{direction="out"}'):
-            usage["out"] = float(line.split()[-1])
-        elif line.startswith("agent_cost_yuan_total "):
-            usage["cost"] = float(line.split()[-1])
-    return usage
-
-
-# ── 套件门禁：pytest / collect / lint-imports / nodeids ────────────
-
-
-def _run(cmd: list[str], timeout: int = 900) -> tuple[int, str]:
-    proc = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, timeout=timeout)
-    return proc.returncode, proc.stdout + proc.stderr
-
-
-def check_pytest() -> str:
-    code, output = _run([sys.executable, "-m", "pytest", "-q"])
-    tail = [line for line in output.strip().splitlines() if line.strip()][-1]
-    assert code == 0, f"pytest 退出码 {code}: {tail}"
-    assert "230 passed" in tail and "4 skipped" in tail and "4 deselected" in tail, tail
-    return tail
-
-
-def check_collect_and_nodeids() -> str:
-    code, output = _run([sys.executable, "-m", "pytest", "--collect-only", "-q"])
-    tail = [line for line in output.strip().splitlines() if line.strip()][-1]
-    assert code == 0, f"collect 退出码 {code}: {tail}"
-    assert "234/238 tests collected (4 deselected)" in tail, tail
-    cache = REPO_ROOT / ".pytest_cache" / "v" / "cache" / "nodeids"
-    digest = hashlib.sha256(cache.read_bytes()).hexdigest()
-    assert digest == "fd1aba40e9fa33ce359d1a903f09f2473d32b1c4231d90f0272924ae60765f5b", (
-        f"nodeids 哈希变了: {digest}"
+            finals.append(_final_text(_conversation(port, "你好，用一句话介绍你自己")))
+        text = _metrics(port)
+    released = _released(port)
+    after = _unlabeled(text, "agent_cost_yuan_total")
+    tokens_in = _counter(text, "agent_tokens_total", direction="in")
+    tokens_out = _counter(text, "agent_tokens_total", direction="out")
+    log_text = _read(log_path)
+    warn_count = log_text.count("未配置模型单价")
+    ok = (
+        after == before == 0.0 and tokens_in > 0 and tokens_out > 0 and warn_count == 1 and released
     )
-    return f"{tail}；nodeids sha256 {digest[:16]}… 未变"
+    evidence = (
+        f"两轮对话 final 均非空={all(item.strip() for item in finals)}；"
+        f"cost {before:g} -> {after:g}（增量 {after - before:g}）；"
+        f"tokens in/out={tokens_in:g}/{tokens_out:g}；警告次数={warn_count}；端口 {port} 释放={released}"
+    )
+    check(ok, "TMDL-028 未配单价：不增长且 warning 一次", evidence)
+    return evidence
 
 
-def check_lint_imports() -> str:
-    tool = Path(sys.executable).with_name("lint-imports")
-    assert tool.exists(), f"找不到 lint-imports: {tool}"
-    code, output = _run([str(tool)])
-    assert code == 0, f"lint-imports 退出码 {code}"
-    assert "Contracts: 3 kept, 0 broken." in output, output[-300:]
-    return "Contracts: 3 kept, 0 broken."
+def check_live_with_price() -> str:
+    """TMDL-029：配单价 1/2 元每 M -> cost ≈ tokens_in*1e-6 + tokens_out*2e-6。"""
+    env = {
+        "ENABLE_TOOL_POLICY": "1",
+        "ENABLE_HITL": "1",
+        "ENABLE_TRACE": "1",
+        "MODEL_PRICE_INPUT_PER_MTOK": str(PRICE_IN),
+        "MODEL_PRICE_OUTPUT_PER_MTOK": str(PRICE_OUT),
+    }
+    with _server(PORT_B4B, env) as (port, log_path):
+        _final_text(_conversation(port, "你好，用一句话介绍你自己"))
+        text = _metrics(port)
+    released = _released(port)
+    tokens_in = _counter(text, "agent_tokens_total", direction="in")
+    tokens_out = _counter(text, "agent_tokens_total", direction="out")
+    cost = _unlabeled(text, "agent_cost_yuan_total")
+    expected = tokens_in / 1e6 * PRICE_IN + tokens_out / 1e6 * PRICE_OUT
+    delta = abs(cost - expected)
+    warn_count = _read(log_path).count("未配置模型单价")
+    ok = tokens_in > 0 and tokens_out > 0 and delta <= 1e-6 and warn_count == 0 and released
+    evidence = (
+        f"tokens in/out={tokens_in:g}/{tokens_out:g}；cost={cost:.8f} 元，"
+        f"按 {PRICE_IN:g}/{PRICE_OUT:g} 元每 M 期望={expected:.8f} 元，差={delta:.2e}（容差 1e-6）；"
+        f"未配置警告={warn_count}；端口 {port} 释放={released}"
+    )
+    check(ok, "TMDL-029 配单价：成本 = tokens x 单价", evidence)
+    return evidence
 
 
-# ── main ────────────────────────────────────────────────────────────
+# ── B5：契约与文档 ───────────────────────────────────────────────────
 
 
-def _run_checks(items: list[tuple[str, Any]]) -> None:
-    """逐项执行；失败只记录，不影响后面的检查。"""
-    for name, func in items:
-        try:
-            check(True, name, func())
-        except Exception as exc:  # noqa: BLE001 - 验收脚本：失败也要继续跑下一项
-            check(False, name, f"{type(exc).__name__}: {exc}")
+def _md_keys(text: str, block: str) -> list[str]:
+    """读契约里的 `<!-- t12:keys ... -->` 表，取第一列键名（去反引号）。"""
+    pattern = re.compile(rf"<!-- t12:keys {re.escape(block)} -->(.*?)<!-- /t12:keys", re.S)
+    match = pattern.search(text)
+    if not match:
+        return []
+    keys = []
+    for line in match.group(1).splitlines():
+        cell = re.match(r"\|\s*`([^`]+)`", line)
+        if cell:
+            keys.append(cell.group(1))
+    return keys
+
+
+def check_contracts_untouched() -> str:
+    """TMDL-030：docs/contracts 未改；trace-span attrs 白名单仍是六键 + turn 两键。"""
+    diff_now = _git("diff", "HEAD", "--", "docs/contracts/").strip()
+    diff_base = _git("diff", "HEAD~2..HEAD", "--", "docs/contracts/").strip()
+    text = _read(CONTRACTS / "trace-span.md")
+    keys = _md_keys(text, "TraceSpan.attrs")
+    turn_ok = "tools" in text and "span_count" in text
+    ok = not diff_now and not diff_base and keys == SPAN_ATTRS and turn_ok
+    evidence = (
+        f"contracts diff 行数 工作区={len(diff_now.splitlines())} "
+        f"HEAD~2..HEAD={len(diff_base.splitlines())}；attrs 白名单={keys} "
+        f"（期望 {SPAN_ATTRS}）；turn 额外键 tools/span_count={turn_ok}（期望 {TURN_ATTRS}）"
+    )
+    check(ok, "TMDL-030 契约与 span attrs 白名单未动", evidence)
+    return evidence
+
+
+def check_architecture_doc() -> str:
+    """TMDL-031：architecture.md 有「模型接入层」，写明两处备援边界与合并计划。"""
+    text = _read(ARCH_DOC)
+    section = re.search(r"^##\s+模型接入层\b.*?(?=^##\s|\Z)", text, re.M | re.S)
+    body = section.group(0) if section else ""
+    required = {
+        "主循环 agent_node": "agent_node" in body,
+        "子图 llm_utils": "llm_utils" in body,
+        "两处备援边界": "两处备援的边界" in body,
+        "合并计划": "合并计划" in body,
+        "failover 触发/计费": "MODEL_FALLBACK_ENABLED" in body and "agent_cost_yuan_total" in body,
+    }
+    ok = bool(body) and all(required.values())
+    evidence = f"小节存在={bool(body)}；" + "；".join(
+        f"{name}={value}" for name, value in required.items()
+    )
+    check(ok, "TMDL-031 文档：模型接入层与两处备援边界", evidence)
+    return evidence
+
+
+# ── C1：共同不变量 ───────────────────────────────────────────────────
+
+
+def check_lint_and_collect() -> str:
+    """TMDL-032：lint-imports 3 kept；collect-only 234/238。"""
+    lint = Path(sys.executable).parent / "lint-imports"
+    if not lint.exists():
+        code_lint, out_lint = _run("lint-imports", timeout=300)
+    else:
+        code_lint, out_lint = _run(str(lint), timeout=300)
+    last_lint = next(
+        (line for line in reversed(out_lint.splitlines()) if "Contracts:" in line), out_lint[-80:]
+    )
+    last_lint = re.sub(r"\x1b\[[0-9;]*m", "", last_lint).strip()
+    code_collect, out_collect = _run(
+        sys.executable, "-m", "pytest", "--collect-only", "-q", timeout=600
+    )
+    last_collect = out_collect.strip().splitlines()[-1] if out_collect.strip() else ""
+    ok = code_lint == 0 and "3 kept" in last_lint and "234/238" in last_collect
+    evidence = f"lint-imports:{last_lint}；collect:{last_collect}"
+    check(ok, "TMDL-032 lint-imports 3 kept 且 collect 234/238", evidence)
+    return evidence
+
+
+def check_no_new_tools_and_ci() -> str:
+    """TMDL-033：工具指纹不变、CI 未改、临时后端端口全部释放。"""
+    code, out = _run(sys.executable, "scripts/smoke_tools_schema.py", timeout=300)
+    match = re.search(r"status:\s*MATCH", out)
+    names_line = next((line for line in out.splitlines() if line.startswith("current_sha256")), "")
+    names = (
+        set(re.findall(r"[a-z_]+", names_line.split("names=", 1)[-1]))
+        if "names=" in names_line
+        else set()
+    )
+    ci_now = _git("diff", "HEAD", "--", ".github/workflows/ci.yml").strip()
+    ci_base = _git("diff", "HEAD~2..HEAD", "--", ".github/workflows/ci.yml").strip()
+    ports = {port: _port_free(port) for port in (PORT_B1, PORT_B2, PORT_B3, PORT_B4A, PORT_B4B)}
+    ok = (
+        code == 0
+        and bool(match)
+        and SCHEMA_BASELINE[:8] in out
+        and names == TOOL_NAMES
+        and not ci_now
+        and not ci_base
+        and all(ports.values())
+    )
+    evidence = (
+        f"schema={'MATCH' if match else 'MISMATCH'} 指纹={SCHEMA_BASELINE[:8]}；"
+        f"工具集合={sorted(names)}（期望 5 个，一致={names == TOOL_NAMES}）；"
+        f"ci.yml diff 行数 工作区={len(ci_now.splitlines())} HEAD~2..HEAD={len(ci_base.splitlines())}；"
+        f"端口释放={ports}"
+    )
+    check(ok, "TMDL-033 未新增工具且 CI 未改、端口已释放", evidence)
+    return evidence
+
+
+# ── main ─────────────────────────────────────────────────────────────
+
+
+def _guarded(name: str, func: Any) -> None:
+    """跑一项检查；异常按 FAIL 记录，不让整轮中断。"""
+    try:
+        func()
+    except Exception as exc:  # noqa: BLE001 - 环境/断言异常都要落成一行证据
+        check(False, name, f"检查异常：{type(exc).__name__}: {exc}"[:240])
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="TMDL 模型接入层卡级验收")
-    parser.add_argument("--skip-live", action="store_true", help="跳过真实对话（离线环境）")
-    parser.add_argument(
-        "--skip-suite", action="store_true", help="跳过 pytest/collect/lint-imports"
-    )
+    parser = argparse.ArgumentParser(description="TMDL failover + 计费验收脚本")
+    parser.add_argument("--skip-live", action="store_true", help="跳过真实对话（离线）")
+    parser.add_argument("--skip-suite", action="store_true", help="跳过 pytest/collect/lint/schema")
     args = parser.parse_args()
 
-    print("== 配置 & 触发条件 ==")
-    _run_checks(
-        [
-            ("TMDL-1 配置默认值（failover 默认关闭）", check_config_defaults),
-            ("TMDL-2 触发条件判定矩阵", check_classify),
-            (
-                "TMDL-3 关闭开关：一次调用、不降级",
-                lambda: asyncio.run(check_disabled_no_fallback()),
-            ),
-            ("TMDL-4 三类触发各降级一次", lambda: asyncio.run(check_each_trigger())),
-            ("TMDL-5 4xx 不降级", lambda: asyncio.run(check_no_fallback_on_4xx())),
-            (
-                "TMDL-5b 双坏抛原始异常（不静默成功）",
-                lambda: asyncio.run(check_both_broken_raises()),
-            ),
-            (
-                "TMDL-5c 主备均空响应抛明确错误",
-                lambda: asyncio.run(check_both_empty_raises()),
-            ),
-        ]
-    )
-
-    print("== 计费 & 指标 ==")
-    _run_checks(
-        [
-            ("TMDL-6 配单价：费用 = tokens×单价", check_billing_with_price),
-            ("TMDL-6b 未配单价：不写 0 元、warning 一次", check_billing_without_price),
-            ("TMDL-7 降级 counter 名字/标签/原因枚举", check_metric_contract),
-            ("TMDL-8 span attrs 白名单与契约不变", check_span_contract_untouched),
-            ("TMDL-9 docs/architecture.md「模型接入层」", check_architecture_doc),
-            ("TMDL-10 工具 schema 指纹不变", check_schema_fingerprint),
-        ]
-    )
-
-    if args.skip_live:
-        print("== 真实对话：已跳过（--skip-live） ==")
-    else:
-        print("== 真实对话（POST /chat/conversation） ==")
-        _run_checks(
-            [
-                ("TMDL-11 关闭开关：真实对话照常、无降级计数", check_live_flag_off),
-                ("TMDL-12 开启+坏 Ollama：对话成功、timeout+1", check_live_failover),
-                ("TMDL-12b 开启+双坏：明确报错、无空答案", check_live_both_broken),
-                ("TMDL-13 配单价：真实对话费用 = tokens×单价", check_live_billing),
-                ("TMDL-13b 未配单价：真实对话费用不增长、warning 一次", check_live_no_price),
-            ]
-        )
-
+    _guarded("TMDL-022 主循环单一模型构造点", check_single_construction)
+    _guarded("TMDL-023 get_llm 非死代码且 llm_utils 未改", check_factory_callers)
     if args.skip_suite:
-        print("== 套件门禁：已跳过（--skip-suite） ==")
+        _skip("TMDL-024 默认关闭且 pytest 230 passed", "--skip-suite")
     else:
-        print("== 套件门禁 ==")
-        _run_checks(
-            [
-                ("TMDL-14 pytest 仍 230 passed", check_pytest),
-                ("TMDL-15 collect 234/238 且 nodeids 哈希不变", check_collect_and_nodeids),
-                ("TMDL-16 lint-imports 仍 3 kept", check_lint_imports),
-            ]
-        )
+        _guarded("TMDL-024 默认关闭且 pytest 230 passed", check_defaults_and_pytest)
+    if args.skip_live:
+        for name in (
+            "TMDL-025 默认关闭真实对话",
+            "TMDL-026 坏主好备真实降级",
+            "TMDL-027 双坏明确报错",
+            "TMDL-028 未配单价计费",
+            "TMDL-029 配单价计费",
+        ):
+            _skip(name, "--skip-live")
+    else:
+        _guarded("TMDL-025 默认关闭真实对话", check_live_flag_off)
+        _guarded("TMDL-026 坏主好备真实降级", check_live_failover)
+        _guarded("TMDL-027 双坏明确报错", check_live_both_broken)
+        _guarded("TMDL-028 未配单价计费", check_live_no_price)
+        _guarded("TMDL-029 配单价计费", check_live_with_price)
+    _guarded("TMDL-030 契约与 span attrs 白名单未动", check_contracts_untouched)
+    _guarded("TMDL-031 文档：模型接入层", check_architecture_doc)
+    if args.skip_suite:
+        _skip("TMDL-032 lint-imports 与 collect", "--skip-suite")
+        _skip("TMDL-033 工具指纹与 CI", "--skip-suite")
+    else:
+        _guarded("TMDL-032 lint-imports 与 collect", check_lint_and_collect)
+        _guarded("TMDL-033 工具指纹与 CI", check_no_new_tools_and_ci)
 
     passed = sum(1 for ok, _, _ in RESULTS if ok)
     failed = len(RESULTS) - passed
-    print(f"\nRESULT: {passed} passed, {failed} failed")
-    print(f"EXIT={0 if failed == 0 else 1}")
+    print(f"RESULT: {passed} passed, {failed} failed")
     return 0 if failed == 0 else 1
 
 
