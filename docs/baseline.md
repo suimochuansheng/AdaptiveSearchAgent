@@ -412,3 +412,7 @@ poetry run python -m evals.run --configs A,B,C --set v4
 
 判据不变，单题当量自动为 1/60；记录方差随题数归一。跑完用
 `python -m evals.gate --baseline <A> --candidate <B>` 复核阈值。
+
+注：B 组 −0.2667 的差异尚未定案。原裁判（qwen3.8-max-0902）免费额度已用尽，
+无法在同裁判下做重复采样验证。该差异将在裁判迁移后（见 §11）用新基线重新评估；
+在此之前不据此得出"治理导致退化"的结论。
