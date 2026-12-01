@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 # Sentry 崩溃自动捕获（仅当配置了 DSN 时启用）
 import sentry_sdk
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from langchain_core.messages import HumanMessage
@@ -46,6 +46,7 @@ from langgraph.types import Command
 from pydantic import BaseModel
 from redis import asyncio as aioredis
 
+from agent.adapters.api.auth import rate_limit, validate_auth_config
 from agent.adapters.api.hitl import frame_type
 from agent.adapters.api.hitl import router as hitl_router
 from agent.observability.langchain_handler import build_callbacks
@@ -240,6 +241,8 @@ async def maintain_async_tasks_loop():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # ---------- 启动阶段 ----------
+    # 0. 鉴权配置自检（TSEC2）：ENABLE_AUTH=True 但 API_KEY_MAP 为空 -> 启动即失败
+    validate_auth_config()
     # 1. 初始化数据库连接和任务表
     await init_checkpointer()
     await ensure_task_states_table()
@@ -822,13 +825,15 @@ def _register_skills_tools() -> bool:
     return True
 
 
-@app.post("/chat/conversation")
+@app.post("/chat/conversation", dependencies=[Depends(rate_limit)])
 async def chat_conversation(request: Request, body: ConversationRequest):
     """会话式 Agent 端点（SSE 流式）。
 
     - 同一 thread_id 多轮对话自动衔接（MessagesState + checkpointer）；
     - 复用与 workflow 端点相同的 Redis 会话锁与 task_states 状态机；
-    - 工具自主选择：search_knowledge / search_tavily / calculator / deep_research。
+    - 工具自主选择：search_knowledge / search_tavily / calculator / deep_research；
+    - 鉴权/限流（TSEC2）：依赖先校验 X-API-Key 再按 tenant 限流；
+      `ENABLE_AUTH=False` 时依赖直接返回 "default"，零 Redis 调用。
     """
     thread_id = body.thread_id
 
@@ -937,7 +942,7 @@ def _task_status_payload(task: dict) -> dict:
     }
 
 
-@app.post("/tasks/conversation", status_code=202)
+@app.post("/tasks/conversation", status_code=202, dependencies=[Depends(rate_limit)])
 async def submit_conversation_task(body: AsyncConversationRequest):
     """提交一个异步会话任务，立即返回 task_id（不阻塞连接）。
 
@@ -974,7 +979,7 @@ async def submit_conversation_task(body: AsyncConversationRequest):
     }
 
 
-@app.get("/tasks/{task_id}/status")
+@app.get("/tasks/{task_id}/status", dependencies=[Depends(rate_limit)])
 async def get_async_task_status(task_id: str):
     """查询异步任务状态与进度（前端轮询）。"""
     from src.async_tasks_store import get_task
@@ -985,7 +990,7 @@ async def get_async_task_status(task_id: str):
     return _task_status_payload(task)
 
 
-@app.get("/tasks/{task_id}/result")
+@app.get("/tasks/{task_id}/result", dependencies=[Depends(rate_limit)])
 async def get_async_task_result(task_id: str):
     """取异步任务结果：完成返回答案；未完成 202；失败返回错误原因。"""
     from src.async_tasks_store import get_task
@@ -1017,7 +1022,7 @@ async def get_async_task_result(task_id: str):
     )
 
 
-@app.post("/tasks/{task_id}/cancel")
+@app.post("/tasks/{task_id}/cancel", dependencies=[Depends(rate_limit)])
 async def cancel_async_task(task_id: str):
     """请求取消任务。真正的停止发生在执行器两个 superstep 之间（不硬杀进程）。"""
     from src.async_tasks_store import get_task, request_cancel

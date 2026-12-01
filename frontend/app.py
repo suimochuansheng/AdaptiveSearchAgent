@@ -21,6 +21,8 @@ from dotenv import load_dotenv
 # ── 环境 & 配置 ──────────────────────────────────────────────
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 FASTAPI_BASE_URL = os.getenv("FASTAPI_BASE_URL", "http://localhost:8000")
+# 后端 API Key（可选）：仅当环境变量 API_KEY 有值时才带 X-API-Key，无值不发空头
+API_KEY = os.getenv("API_KEY", "")
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -52,6 +54,11 @@ _STREAM_CHUNK_SIZE = 60
 RAG_GATEWAY_BASE_URL = os.getenv("RAG_GATEWAY_BASE_URL", "http://localhost:8100")
 ALLOWED_UPLOAD_EXTS = {".pdf", ".docx", ".md", ".txt"}
 SESSION_UPLOAD_HISTORY = "upload_history"
+
+
+def _backend_headers() -> dict[str, str]:
+    """后端鉴权头：API_KEY 有值才加 X-API-Key；无值返回空 dict（不发空头）。"""
+    return {"X-API-Key": API_KEY} if API_KEY else {}
 
 
 def _format_file_size(num_bytes: int) -> str:
@@ -205,6 +212,7 @@ async def _stream_agent(  # noqa: C901
         "POST",
         f"{FASTAPI_BASE_URL}/chat/stream",
         json=payload,
+        headers=_backend_headers(),
     ) as response:
         response.raise_for_status()
 
@@ -553,6 +561,7 @@ async def _stream_conversation(
         "POST",
         f"{FASTAPI_BASE_URL}{CONVERSATION_ENDPOINT}",
         json=payload,
+        headers=_backend_headers(),
     ) as response:
         response.raise_for_status()
         return await _consume_conversation_frames(response, output_msg, step)
@@ -668,7 +677,7 @@ async def _resume_conversation(
     body = _build_resume_body(interrupt_data, decision)
     url = f"{FASTAPI_BASE_URL}{CONVERSATION_ENDPOINT}/{thread_id}/resume"
 
-    async with client.stream("POST", url, json=body) as response:
+    async with client.stream("POST", url, json=body, headers=_backend_headers()) as response:
         status = response.status_code
         if status in (404, 405):
             await cl.Message(content=RESUME_DISABLED_MESSAGE).send()
@@ -756,7 +765,9 @@ async def _drain_reject_resume(
         async with httpx.AsyncClient(  # noqa: SIM117 —— 流式读取必须活在 client 作用域内
             timeout=httpx.Timeout(300.0, connect=10.0)
         ) as client:
-            async with client.stream("POST", url, json=body) as response:
+            async with client.stream(
+                "POST", url, json=body, headers=_backend_headers()
+            ) as response:
                 status = response.status_code
                 if status in (404, 405):
                     _resolve_resume_status(status_fut, "unavailable")

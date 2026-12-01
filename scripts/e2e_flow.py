@@ -111,6 +111,8 @@ SKIP = "SKIP"
 
 # 运行期配置（`configure()` 写入）
 _API = API_DEFAULT
+#: 后端鉴权 key（`--api-key` / E2E_API_KEY）；None = 不发 X-API-Key
+_API_KEY: str | None = None
 _PSQL_PREFIX: list[str] = []
 _REDIS_PREFIX: list[str] = []
 
@@ -118,11 +120,12 @@ _REDIS_PREFIX: list[str] = []
 # ── 配置与前置 ───────────────────────────────────────────────────────
 
 
-def configure(api: str | None = None) -> None:
-    """解析 `--api` / `E2E_*` 覆盖，构造 psql / redis-cli 命令前缀。"""
-    global _API, _PSQL_PREFIX, _REDIS_PREFIX
+def configure(api: str | None = None, api_key: str | None = None) -> None:
+    """解析 `--api` / `--api-key` / `E2E_*` 覆盖，构造 psql / redis-cli 命令前缀。"""
+    global _API, _API_KEY, _PSQL_PREFIX, _REDIS_PREFIX
 
     _API = (api or os.environ.get("E2E_API") or API_DEFAULT).rstrip("/")
+    _API_KEY = (api_key or os.environ.get("E2E_API_KEY") or "").strip() or None
 
     explicit_psql = os.environ.get("E2E_PSQL")
     if explicit_psql:
@@ -378,8 +381,13 @@ def latest_trace_spans(since_ts: datetime) -> list[dict[str, Any]]:
 
 
 def _client() -> httpx.Client:
-    """建一个读超时较长的客户端（深调研可能跑几分钟）。"""
-    return httpx.Client(timeout=httpx.Timeout(READ_TIMEOUT, connect=5.0))
+    """建一个读超时较长的客户端（深调研可能跑几分钟）；有 key 才带 X-API-Key。"""
+    return httpx.Client(timeout=httpx.Timeout(READ_TIMEOUT, connect=5.0), headers=_headers())
+
+
+def _headers() -> dict[str, str]:
+    """后端鉴权头：`--api-key` 给了才加 X-API-Key，没给不发空头。"""
+    return {"X-API-Key": _API_KEY} if _API_KEY else {}
 
 
 def _parse_frame(line: str) -> dict[str, Any] | None:
@@ -730,8 +738,13 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help=f"后端地址（默认取 E2E_API，否则 {API_DEFAULT}）",
     )
+    parser.add_argument(
+        "--api-key",
+        default=None,
+        help="后端鉴权 key（ENABLE_AUTH=true 时必填；也可用 E2E_API_KEY，缺省不发 X-API-Key）",
+    )
     args = parser.parse_args(argv)
-    configure(args.api)
+    configure(args.api, args.api_key)
 
     print(f"E2E 跨层校验 · API={_API}")
 

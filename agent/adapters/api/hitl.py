@@ -31,11 +31,12 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from langgraph.types import Command
 from pydantic import BaseModel
 
+from agent.adapters.api.auth import rate_limit
 from agent.adapters.tools import executor
 from agent.observability.metrics import observe_approval
 from config import settings
@@ -171,7 +172,7 @@ async def _pending_interrupt(graph: Any, config: dict[str, Any]) -> bool:
 # ── resume 路由 ──────────────────────────────────────────────────────
 
 
-@router.post("/chat/conversation/{thread_id}/resume")
+@router.post("/chat/conversation/{thread_id}/resume", dependencies=[Depends(rate_limit)])
 async def resume_conversation(
     thread_id: str, body: ResumeRequest, request: Request
 ) -> StreamingResponse:
@@ -179,6 +180,7 @@ async def resume_conversation(
 
     B 卡埋点：每个返回分支记一次审批结果（200 approve/reject、409 重放、
     410 过期、404 冲突），不改状态码与执行流程。
+    TSEC2：鉴权/限流依赖在最前面（`ENABLE_AUTH=False` 时零副作用）。
     """
     try:
         response = await _resume_conversation_impl(thread_id, body, request)

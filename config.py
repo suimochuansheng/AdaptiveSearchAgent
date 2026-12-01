@@ -276,6 +276,18 @@ class Settings(BaseSettings):
     # 打开后所有工具输出（含 MCP / 子代理）与 load_skill 正文统一用 <untrusted> 包裹。
     ENABLE_TOOL_OUTPUT_GUARD: bool = False
 
+    # ── 新功能开关：API Key 鉴权 + 限流（TSEC2，最小版）──
+    # 默认关闭：关时 require_api_key 直接返回 "default"，不解析 API_KEY_MAP、
+    # 不碰 Redis、不改任何状态码 —— 与改造前逐字节等价。
+    # 开启后只有 /chat/conversation、/chat/conversation/{tid}/resume、/tasks/* 需要
+    # X-API-Key；/health 与 /metrics 豁免（探活/抓取不能带业务凭据）。
+    ENABLE_AUTH: bool = False
+    # key -> tenant 映射，格式 "key1:tenantA,key2:tenantB"（逗号分隔，key/tenant 都不许空）。
+    # 开启鉴权但这里为空时，服务在启动阶段直接失败并打印配置示例。
+    API_KEY_MAP: str = ""
+    # 每个 tenant 每分钟的请求上限（固定窗口，非令牌桶）；<=0 表示不限流。
+    RATE_LIMIT_PER_MINUTE: int = 60
+
     # ── 可观测性指标（B 卡：指标 + 告警）──
     # 默认开启：只加埋点与 GET /metrics，不改变 agent 行为与 SSE 帧；
     # 关闭时埋点直接 return（零累加），/metrics 返回 404。

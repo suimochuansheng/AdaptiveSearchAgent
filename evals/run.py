@@ -547,7 +547,9 @@ async def _evaluate(
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     timeout = httpx.Timeout(args.timeout)
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    # 鉴权（TSEC2）：--api-key 给了才带 X-API-Key；默认 None 时不发头
+    backend_headers = {"X-API-Key": args.api_key} if args.api_key else {}
+    async with httpx.AsyncClient(timeout=timeout, headers=backend_headers) as client:
         for index, item in enumerate(questions, start=1):
             case_id = str(item.get("id"))
             question = str(item.get("question") or "")
@@ -770,6 +772,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dataset", default="", help="自定义数据集 YAML（覆盖 --set）")
     parser.add_argument("--limit", type=int, default=0, help="只跑前 N 题（0 = 全部）")
     parser.add_argument("--base-url", default="http://127.0.0.1:8000", help="后端地址")
+    parser.add_argument(
+        "--api-key",
+        default=None,
+        help="后端鉴权 key（ENABLE_AUTH=true 时必填；缺省不发 X-API-Key）",
+    )
     parser.add_argument("--judge-model", default=DEFAULT_JUDGE_MODEL, help="裁判模型")
     parser.add_argument("--timeout", type=float, default=300.0, help="单题超时（秒）")
     parser.add_argument("--startup-timeout", type=float, default=90.0, help="后端启动超时（秒）")
@@ -842,6 +849,8 @@ def main(argv: list[str] | None = None) -> int:
     judge_client = OpenAI(
         base_url=settings.ALIYUN_QWEN_BASE_URL,
         api_key=settings.ALIYUN_QWEN_API_KEY,
+        # TSEC2：判分请求同样带上 X-API-Key（默认 None 时不发头）
+        default_headers={"X-API-Key": args.api_key} if args.api_key else None,
     )
     print(
         f"数据集：{dataset}（{len(questions)} 题）"
