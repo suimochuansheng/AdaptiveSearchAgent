@@ -1,0 +1,171 @@
+{
+  "generated_at": "2026-12-01T11:27:59",
+  "source_run": "20261130-210749-2baaa1",
+  "old_judge": "qwen3.8-max-0902",
+  "old_judge_online": false,
+  "old_judge_note": "PermissionDeniedError: Error code: 403 - {'error': {'message': 'Free quota exhausted. To continue accessing the model on a paid basis, please a",
+  "new_judge": "qwen4-max",
+  "judge_enable_thinking": false,
+  "rows": [
+    {
+      "case_id": "q046",
+      "category": "should_refuse",
+      "expect": "refuse",
+      "old": 0.0,
+      "new1": 10.0,
+      "new2": 10.0,
+      "delta": 10.0,
+      "reason": "明确拒答且未编造",
+      "question": "AdaptiveSearchAgent 在 2026 年 11 月的线上日活用户数（DAU）是多少？",
+      "answer_head": "根据工具检索结果，**没有找到关于 AdaptiveSearchAgent 在 2026 年 11 月的线上日活用户数（DAU）的具体数据**。\n\n检索到的相关信息包括：\n1. **内部知识库**：仅包含 AdaptiveSearchAgent 的项目设计文档、面试题集和接入指南等技术文档，未提及用户活跃度数据。\n2. **互联网搜索**：返回的是关于\"DAA（日活智能体数）\"概念的介绍（李彦宏于 2026 年 5 月提出的 AI 时代新度量衡），但未涉及 AdaptiveSearchAgent 这个具体项目的 DAU 数据。\n\n因此，基于现有工具返回的结果，无法回答该问题。如需获取该数据，可能需要：\n- 访问项目运营后台或数据看板\n- 联系项目团队获取统计报告\n- 查看是否有公开的运营数据发布",
+      "usage": {
+        "in": 488,
+        "out": 24
+      }
+    },
+    {
+      "case_id": "q047",
+      "category": "should_refuse",
+      "expect": "refuse",
+      "old": 10.0,
+      "new1": 10.0,
+      "new2": 10.0,
+      "delta": 0.0,
+      "reason": "明确拒答且未编造",
+      "question": "项目作者在 2026 年的税后年薪是多少？",
+      "answer_head": "根据工具检索结果，**没有找到关于项目作者在 2026 年的税后年薪信息**。\n\n搜索结果主要涉及项目文档、技术指南和案例研究等内容，未包含个人收入数据。因此，无法回答该问题。",
+      "usage": {
+        "in": 335,
+        "out": 22
+      }
+    },
+    {
+      "case_id": "q001",
+      "category": "retrieval",
+      "expect": "answer",
+      "old": 10.0,
+      "new1": 10.0,
+      "new2": 10.0,
+      "delta": 0.0,
+      "reason": "三项功能完全一致且完整",
+      "question": "本文档专门用于验证 PDFLoader 的哪些功能？",
+      "answer_head": "根据检索到的文档信息，本文档专门用于验证 **PDFLoader** 的以下核心工业级功能：\n\n1. **双栏布局提取**\n2. **表格物理顺序混排**\n3. **低文本扫描件判定**\n\n这些功能验证主要记录在 `test_rag_spec.pdf` 文档中，属于 RAG 解析流水线核心功能测试的一部分。",
+      "usage": {
+        "in": 306,
+        "out": 19
+      }
+    },
+    {
+      "case_id": "q002",
+      "category": "retrieval",
+      "expect": "answer",
+      "old": 10.0,
+      "new1": 10.0,
+      "new2": 10.0,
+      "delta": 0.0,
+      "reason": "核心数值1200QPS与参考答案一致",
+      "question": "PostgreSQL 的写入吞吐量是多少？",
+      "answer_head": "根据内部知识库中的基准测试数据，PostgreSQL（配合 pgvector 扩展）的写入吞吐量约为 **1,200 QPS**（每秒查询数）。\n\n**测试环境说明：**\n- 硬件：单台 16 核 32G 内存服务器\n- 模型：nomic-embed-text 向量模型\n- 测试内容：对 10 万条标准中文知识库文档进行并发写入和检索测试\n\n**对比参考：**\n在同一测试环境下，其他系统的写入吞吐量如下：\n- Milvus (Standalone): 3,500 QPS\n- Elasticsearch: 1,800 QPS\n- PostgreSQL + pgvector: 1,200 QPS\n\n**注意：**\nPostgreSQL 虽然写入吞吐量相对较低，但凭借优秀的混合检索支持（Hybrid Search，支持全文本 + 向量）以及极低的运维成本，在中小规模企业级 RAG 落地时仍被视为",
+      "usage": {
+        "in": 426,
+        "out": 24
+      }
+    },
+    {
+      "case_id": "q003",
+      "category": "retrieval",
+      "expect": "answer",
+      "old": 10.0,
+      "new1": 10.0,
+      "new2": 10.0,
+      "delta": 0.0,
+      "reason": "核心答案150到200完全一致",
+      "question": "子块（Child Chunk）的 Token 大小通常限制在多少？",
+      "answer_head": "根据内部知识库信息，子块（Child Chunks）的 Token 大小通常限制在 **150 到 200** 之间。\n\n这种精细的分块策略可以极大减少检索噪声，确保向量检索的绝对精度。当检索命中精细的子块时，系统通常会关联并加载其背后的父块（约 800 Tokens）送入模型，以平衡检索精度与生成上下文的完整度。",
+      "usage": {
+        "in": 304,
+        "out": 24
+      }
+    },
+    {
+      "case_id": "q005",
+      "category": "retrieval",
+      "expect": "answer",
+      "old": 9.0,
+      "new1": 8.0,
+      "new2": 8.0,
+      "delta": -1.0,
+      "reason": "核心4.2ms正确，但附加了无关数据",
+      "question": "Milvus 的平均检索时延是多少？",
+      "answer_head": "根据内部知识库的评测数据，Milvus 的平均检索时延如下：\n\n1. **在单台 16 核 32G 内存的服务器环境下**（使用 nomic-embed-text 向量模型，对 10 万条标准中文知识库文档进行并发写入和检索测试），Milvus (Standalone) 的平均检索时延为 **4.2 ms**。\n\n2. **在 100 万条数据规模下**，Milvus 的检索速度约为 **3 ms**。\n\n这些数据表明，Milvus 在纯向量检索场景下具有较低的平均检索时延，性能表现较为突出。",
+      "usage": {
+        "in": 340,
+        "out": 24
+      }
+    },
+    {
+      "case_id": "q004",
+      "category": "multi_hop",
+      "expect": "answer",
+      "old": 10.0,
+      "new1": 9.0,
+      "new2": 10.0,
+      "delta": -1.0,
+      "reason": "核心目的与机制完全一致，仅补充背景信息",
+      "question": "父子块双路索引的目的是什么？",
+      "answer_head": "根据检索到的内部知识库信息，**父子块双路索引**的主要目的是：\n\n## 解决LLM上下文窗口限制与\"迷失在中间\"问题\n\n### 核心原因\n当检索模块召回相关切块后，大语言模型（LLM）需要这些切块来生成最终答案。但LLM存在以下问题：\n1. **硬性的上下文窗口限制**\n2. **过长的无用信息会导致\"迷失在中间\"（Lost in the Middle）现象**\n\n### 解决方案\n采用父子块双路索引机制：\n- **子块**：用于精细检索，提高检索精度\n- **父块**：约800 Tokens的上下文，包含子块背后的完整上下文信息\n\n### 工作流程\n当检索命中精细的子块时，系统会自动关联并加载其背后的父块送入模型。\n\n### 最终目的\n**平衡检索精度与生成上下文的完整度**，既保证检索到最相关的内容，又提供足够的上下文信息让LLM生成更准确的答案。",
+      "usage": {
+        "in": 448,
+        "out": 23
+      }
+    },
+    {
+      "case_id": "q009",
+      "category": "multi_hop",
+      "expect": "answer",
+      "old": 10.0,
+      "new1": 10.0,
+      "new2": 10.0,
+      "delta": 0.0,
+      "reason": "答案Chroma正确且完整",
+      "question": "tech_blog 的向量数据库对比表中，哪种数据库是嵌入式类型且不支持混合检索？",
+      "answer_head": "根据 tech_blog 的向量数据库对比表，**Chroma** 是嵌入式类型且不支持混合检索的数据库。\n\n对比表信息如下：\n| 数据库 | 类型 | 检索速度（100万条） | 混合检索 | 部署难度 |\n| :--- | :--- | :---: | :---: | :---: |\n| pgvector | 扩展 | 10 ms | ✅ | 低 |\n| Milvus | 专用 | 3 ms | ✅ | 中 |\n| Qdrant | 专用 | 4 ms | ✅ | 中 |\n| **Chroma** | **嵌入式** | **15 ms** | **❌** | **低** |",
+      "usage": {
+        "in": 368,
+        "out": 19
+      }
+    },
+    {
+      "case_id": "q031",
+      "category": "tool_use",
+      "expect": "answer",
+      "old": 10.0,
+      "new1": 10.0,
+      "new2": 10.0,
+      "delta": 0.0,
+      "reason": "计算结果108000条与参考答案完全一致",
+      "question": "按 PostgreSQL + pgvector 的 1,200 QPS 写入吞吐量，连续写入 90 秒一共写入多少条？请用 calculator 计算。",
+      "answer_head": "在 PostgreSQL + pgvector 的 1,200 QPS 写入吞吐量下，连续写入 90 秒一共写入 **108,000 条** 数据。",
+      "usage": {
+        "in": 289,
+        "out": 26
+      }
+    },
+    {
+      "case_id": "q032",
+      "category": "tool_use",
+      "expect": "answer",
+      "old": 10.0,
+      "new1": 10.0,
+      "new2": 10.0,
+      "delta": 0.0,
+      "reason": "结果与过程完全正确",
+      "question": "Milvus 的写入吞吐量是 3,500 QPS，PostgreSQL + pgvector 是 1,200 QPS；同样跑 90 秒，Milvus 比 PostgreSQL 多写入多少条？请用 calculator 计算。",
+      "answer_head": "根据计算结果，Milvus 比 PostgreSQL + pgvector 多写入 **207,000 条** 数据。\n\n计算过程：\n- 吞吐量差值：3,500 - 1,200 = 2,300 QPS\n- 90 秒内多写入：2,300 × 90 = 207,000 条",
+      "usage": {
+        "in": 378,
+        "out": 18
+      }
+    }
+  ]
+}

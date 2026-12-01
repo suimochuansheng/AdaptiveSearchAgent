@@ -74,6 +74,8 @@ class Settings(BaseSettings):
     # 评测裁判模型（Ragas 三指标 + Agent judge 共用）。
     # 留空时取 ALIYUN_QWEN_MODEL_NAME，保证"裁判是谁"只有一个事实来源；
     # 需要临时换裁判时用环境变量 EVAL_JUDGE_MODEL=... ，不要改 .env。
+    # TJUDGE（2026-12-01）：裁判已迁到 qwen4-max——官方只给这一个 model ID，没有带日期
+    # 快照；换裁判 = 重建基线，§9/§10（qwen3.8-max-0902）从此只作历史基线。
     EVAL_JUDGE_MODEL: str = ""
 
     @model_validator(mode="after")

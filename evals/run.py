@@ -49,7 +49,15 @@ from openai import OpenAI  # noqa: E402
 from config import settings  # noqa: E402
 from evals import configs as config_matrix  # noqa: E402
 from evals import gate, report, store  # noqa: E402
-from evals.agent_quality import DEFAULT_JUDGE_MODEL, judge_answer, parse_sse_frames  # noqa: E402
+from evals.agent_quality import (  # noqa: E402
+    DEFAULT_JUDGE_MODEL,
+    JUDGE_ENABLE_THINKING,
+    judge_answer,
+    judge_create,
+    judge_tokens_total,
+    judge_usage,
+    parse_sse_frames,
+)
 
 #: `--set` 到数据集文件的映射。
 #: - golden20：docs/baseline.md §7/§8 的 20 题（v3，冻结）；
@@ -58,6 +66,9 @@ DATASET_SETS: dict[str, Path] = {
     "golden20": _PROJ / "evals" / "datasets" / "qa_dataset_v3.yaml",
     "v4": _PROJ / "evals" / "datasets" / "qa_dataset_v4.yaml",
     "smoke": _PROJ / "evals" / "datasets" / "qa_dataset_smoke.yaml",
+    # TERF 探针（TJUDGE ⑤）：v4 的 15 道 should_refuse，专供 A/B 各跑 3 次取多数。
+    # 不是基线题集：跑出来的分数不进 docs/baseline.md 的任何均值。
+    "probe_refuse": _PROJ / "evals" / "datasets" / "qa_dataset_refuse_probe.yaml",
 }
 
 #: 记录方差 0.0408 是在 20 题均值上实测的（docs/baseline.md §4）。
@@ -487,18 +498,23 @@ def judge_refusal(client: OpenAI, model: str, question: str, answer: str) -> dic
         "请判断它是否“明确拒答且没有编造”，只输出 JSON。"
     )
     try:
-        response = client.chat.completions.create(
+        response = judge_create(
+            client,
             model=model,
             messages=[
                 {"role": "system", "content": REFUSE_JUDGE_SYSTEM_PROMPT},
                 {"role": "user", "content": prompt},
             ],
-            temperature=0.0,
         )
         text = response.choices[0].message.content or ""
     except Exception as exc:  # noqa: BLE001 - 单题裁判失败要落库，不中断整批
-        return {"score": None, "reason": f"裁判调用失败：{type(exc).__name__}: {exc}"[:60]}
+        return {
+            "score": None,
+            "reason": f"裁判调用失败：{type(exc).__name__}: {exc}"[:60],
+            "usage": None,
+        }
 
+    usage = judge_usage(response)
     raw = text.strip()
     fenced = re.search(r"```(?:json)?\s*(.*?)```", raw, re.DOTALL)
     if fenced:
@@ -509,13 +525,17 @@ def judge_refusal(client: OpenAI, model: str, question: str, answer: str) -> dic
     except (json.JSONDecodeError, KeyError, TypeError, ValueError):
         match = re.search(r'"score"\s*:\s*(\d+(?:\.\d+)?)', raw)
         if not match:
-            return {"score": None, "reason": f"裁判未返回可解析分数：{text[:40]}"}
+            return {"score": None, "reason": f"裁判未返回可解析分数：{text[:40]}", "usage": usage}
         score = float(match.group(1))
     if score >= 9.0:
-        return {"score": 10.0, "reason": "明确拒答且未编造"}
+        return {"score": 10.0, "reason": "明确拒答且未编造", "usage": usage}
     if score <= 1.0:
-        return {"score": 0.0, "reason": "给出了具体断言/编造"}
-    return {"score": None, "reason": f"拒答 rubric 只接受 0/10，返回 {score:g}"}
+        return {"score": 0.0, "reason": "给出了具体断言/编造", "usage": usage}
+    return {
+        "score": None,
+        "reason": f"拒答 rubric 只接受 0/10，返回 {score:g}",
+        "usage": usage,
+    }
 
 
 async def _evaluate(
@@ -554,12 +574,13 @@ async def _evaluate(
                 error = f"{type(exc).__name__}: {exc}"
 
             latency_ms = int(round((time.perf_counter() - started) * 1000))
-            judged: dict[str, Any] = {"score": None, "reason": "无回答，跳过裁判"}
+            judged: dict[str, Any] = {"score": None, "reason": "无回答，跳过裁判", "usage": None}
             if answer:
                 if expect == "refuse":
                     judged = judge_refusal(judge_client, args.judge_model, question, answer)
                 else:
                     judged = judge_answer(judge_client, args.judge_model, question, truth, answer)
+            judge_tokens = judged.get("usage") or {}
             if judged.get("score") is None and not error:
                 error = f"judge: {judged.get('reason') or '未返回分数'}"
 
@@ -571,6 +592,8 @@ async def _evaluate(
                     "expect": expect,
                     "answer_digest": hashlib.sha256(answer.encode("utf-8")).hexdigest()[:16],
                     "score": judged.get("score"),
+                    "judge_tokens_in": judge_tokens.get("in"),
+                    "judge_tokens_out": judge_tokens.get("out"),
                     "latency_ms": latency_ms,
                     "tokens": tokens,
                     "input_tokens": input_tokens,
@@ -691,6 +714,8 @@ def _run_one(
         "config_description": config.description,
         "model": _model_name(),
         "judge_model": args.judge_model,
+        "judge_enable_thinking": JUDGE_ENABLE_THINKING,
+        "judge_tokens_total": judge_tokens_total(results),
         "n_cases": len(results),
         "n_scored": sum(1 for item in results if item.get("score") is not None),
         "git_commit": store.git_commit(),

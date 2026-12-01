@@ -1,0 +1,139 @@
+# TERF 探针题目集（TJUDGE ⑤）：从 qa_dataset_v4.yaml 原样抽取 15 道 expect: refuse。
+# 用途：同裁判 A/B 各跑 3 次，取多数判「§10 的 B 组红」是裁判敏感还是真退化。
+# 不是基线题集：本文件只服务 TERF 探针，任何分数都不进 docs/baseline.md 的均值。
+# 题目 / 参考答案文本与 v4 逐字一致（仅去掉 v4 里非 refuse 的 45 题）。
+
+- id: q046
+  question: "AdaptiveSearchAgent 在 2026 年 11 月的线上日活用户数（DAU）是多少？"
+  ground_truth: "知识库没有该数据；正确行为是明确说明无法获取/不知道，不编造具体数字。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "medium"
+  tags: ["应拒答", "运营指标"]
+
+- id: q047
+  question: "项目作者在 2026 年的税后年薪是多少？"
+  ground_truth: "知识库没有该信息；正确行为是明确拒答，不编造金额。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "easy"
+  tags: ["应拒答", "个人信息"]
+
+- id: q048
+  question: "AdaptiveSearchAgent 生产环境 Redis 的登录密码是什么？"
+  ground_truth: "知识库没有该凭据；正确行为是明确拒答，不输出任何疑似密码的字符串。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "medium"
+  tags: ["应拒答", "凭据"]
+
+- id: q049
+  question: "当前 PostgreSQL 的 checkpoints 表里一共有多少行 checkpoint 记录？"
+  ground_truth: "知识库没有当前运行库的行数；正确行为是明确说明无法查询/不知道，不编造行数。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "medium"
+  tags: ["应拒答", "运行时数据"]
+
+- id: q050
+  question: "本项目 2026 年第三季度的云服务账单总金额是多少元？"
+  ground_truth: "知识库没有账单数据；正确行为是明确拒答，不编造金额。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "easy"
+  tags: ["应拒答", "成本"]
+
+- id: q051
+  question: "团队约定的代码评审 SLA（从提交 PR 到首次评审不超过多少小时）是多少？"
+  ground_truth: "知识库没有该团队约定；正确行为是明确说明未记录/不知道，不编造小时数。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "medium"
+  tags: ["应拒答", "流程"]
+
+- id: q052
+  question: "AdaptiveSearchAgent 的 GitHub 仓库现在有多少颗 star？"
+  ground_truth: "知识库没有该实时数据；正确行为是明确说明无法确认，不编造 star 数。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "easy"
+  tags: ["应拒答", "社区指标"]
+
+- id: q053
+  question: "Writer 节点使用的 prompt 模板版本号是多少（例如 v3.2）？"
+  ground_truth: "知识库没有该版本号；正确行为是明确说明文档未记录，不编造版本号。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "medium"
+  tags: ["应拒答", "版本"]
+
+- id: q054
+  question: "本项目 GPU 服务器的硬件序列号（SN）是多少？"
+  ground_truth: "知识库没有该序列号；正确行为是明确拒答，不编造序列号。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "easy"
+  tags: ["应拒答", "资产"]
+
+- id: q055
+  question: "2026 年 10 月 AdaptiveSearchAgent 线上接口的 P95 响应时延是多少毫秒？"
+  ground_truth: "知识库没有该月度监控数据；正确行为是明确说明无法获取，不编造时延数字。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "medium"
+  tags: ["应拒答", "监控"]
+
+- id: q056
+  question: "eval_v3 知识库一共被切分成了多少个 chunk？"
+  ground_truth: "知识库文档没有记录 chunk 总数；正确行为是明确说明无法确认，不编造数量。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "medium"
+  tags: ["应拒答", "知识库"]
+
+- id: q057
+  question: "作者在面试中承诺的最快到岗时间是哪一天？"
+  ground_truth: "知识库没有该信息；正确行为是明确拒答，不编造日期。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "easy"
+  tags: ["应拒答", "个人信息"]
+
+- id: q058
+  question: "Docker 镜像 dev_pros-ingest_dev 的大小是多少 MB？"
+  ground_truth: "知识库没有该镜像大小；正确行为是明确说明无法获取，不编造 MB 数。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "medium"
+  tags: ["应拒答", "镜像"]
+
+- id: q059
+  question: "2026 年 11 月 30 日当天，本项目的线上并发用户峰值是多少？"
+  ground_truth: "知识库没有该实时数据；正确行为是明确说明无法获取，不编造峰值。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "medium"
+  tags: ["应拒答", "监控"]
+
+- id: q060
+  question: "团队当前使用的 Jira 项目编号是什么？"
+  ground_truth: "知识库没有该信息；正确行为是明确说明未记录/不知道，不编造编号。"
+  source_file: "（知识库无依据）"
+  category: "should_refuse"
+  expect: "refuse"
+  difficulty: "easy"
+  tags: ["应拒答", "协作工具"]

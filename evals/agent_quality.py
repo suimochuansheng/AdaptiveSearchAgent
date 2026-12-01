@@ -29,6 +29,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import subprocess
 import sys
@@ -63,6 +64,79 @@ JUDGE_SYSTEM_PROMPT = """你是严格的答案评分员。给你：问题、参�
 - 1~3：错误、答非所问或编造
 只输出 JSON：{"score": <1~10 的整数>, "reason": "<20 字以内的理由>"}
 不要输出解释、不要代码块。"""
+
+logger = logging.getLogger(__name__)
+
+#: 裁判思考模式开关（TJUDGE）。qwen4-max 认 `enable_thinking`：关掉后裁判只出这一句
+#: JSON，省 output token 且打分更稳。它不改 rubric / temperature / 阈值，只影响
+#: "裁判怎么生成这一句话"，因此不算改判据。
+JUDGE_ENABLE_THINKING = False
+
+#: 裁判是否接受 `enable_thinking`：None=还没试过，False=试过且不支持（之后不再传）。
+_judge_thinking_supported: bool | None = None
+
+
+def _judge_thinking_rejected(exc: Exception) -> bool:
+    """异常是不是"不认识 enable_thinking"（只认 400 且错误文本里点了参数名）。"""
+    return getattr(exc, "status_code", None) == 400 and "enable_thinking" in str(exc)
+
+
+def judge_create(
+    client: OpenAI, *, model: str, messages: list[dict[str, str]], **kwargs: Any
+) -> Any:
+    """裁判统一调用入口：默认关思考；参数不被接受时**降级一次**并 warning 一次。
+
+    降级只对"参数不认识"生效：鉴权 / 额度 / 网络错误照常抛出，由调用方落成
+    `score=None + reason`，不在这里吞掉（吞掉会把"没评上"伪装成"评了低分"）。
+    """
+    global _judge_thinking_supported
+    request: dict[str, Any] = {"model": model, "messages": messages, "temperature": 0.0, **kwargs}
+    if _judge_thinking_supported is False:
+        return client.chat.completions.create(**request)
+    try:
+        response = client.chat.completions.create(
+            **request, extra_body={"enable_thinking": JUDGE_ENABLE_THINKING}
+        )
+    except Exception as exc:  # noqa: BLE001 - 只在"参数不认识"时降级，其余原样上抛
+        if not _judge_thinking_rejected(exc):
+            raise
+        _judge_thinking_supported = False
+        logger.warning(
+            "裁判 %s 不接受 enable_thinking（%s）；本进程降级为不传该参数，"
+            "思考模式由服务端默认决定，meta 仍记 judge_enable_thinking=%s",
+            model,
+            type(exc).__name__,
+            JUDGE_ENABLE_THINKING,
+        )
+        return client.chat.completions.create(**request)
+    _judge_thinking_supported = True
+    return response
+
+
+def judge_usage(response: Any) -> dict[str, int | None] | None:
+    """取裁判 token 用量 `{"in": prompt_tokens, "out": completion_tokens}`。
+
+    取不到就返回 None，绝不抛异常——埋点坏了不能连累评分。
+    """
+    try:
+        usage = response.usage
+    except Exception:  # noqa: BLE001 - 代理 / mock / 不同版本客户端字段不一致
+        return None
+    if usage is None:
+        return None
+    prompt_tokens = getattr(usage, "prompt_tokens", None)
+    completion_tokens = getattr(usage, "completion_tokens", None)
+    if prompt_tokens is None and completion_tokens is None:
+        return None
+    return {"in": prompt_tokens, "out": completion_tokens}
+
+
+def judge_tokens_total(results: list[dict[str, Any]]) -> dict[str, int]:
+    """把每题 `judge_tokens_in/out` 各自累加成 meta 用的总数（缺值按 0，不写 null）。"""
+    return {
+        "in": sum(int(item.get("judge_tokens_in") or 0) for item in results),
+        "out": sum(int(item.get("judge_tokens_out") or 0) for item in results),
+    }
 
 
 # ── 纯函数（可单测，不依赖网络）────────────────────────────────────────
@@ -197,9 +271,10 @@ async def ask_agent(
 
 
 def judge_answer(client: OpenAI, model: str, question: str, truth: str, answer: str) -> dict:
-    """调 judge 模型打分。"""
+    """调 judge 模型打分；返回值带 `usage`（取不到为 None）。"""
     try:
-        response = client.chat.completions.create(
+        response = judge_create(
+            client,
             model=model,
             messages=[
                 {"role": "system", "content": JUDGE_SYSTEM_PROMPT},
@@ -208,14 +283,13 @@ def judge_answer(client: OpenAI, model: str, question: str, truth: str, answer: 
                     "content": build_judge_prompt(question, truth, answer),
                 },
             ],
-            temperature=0.0,
         )
         text = response.choices[0].message.content or ""
     except Exception as exc:  # noqa: BLE001 - judge 失败要记录，不要中断整批
-        return {"score": None, "reason": f"judge 调用失败: {exc}"}
+        return {"score": None, "reason": f"judge 调用失败: {exc}", "usage": None}
 
     score, reason = parse_judge_score(text)
-    return {"score": score, "reason": reason}
+    return {"score": score, "reason": reason, "usage": judge_usage(response)}
 
 
 def _git_commit() -> str:
@@ -262,11 +336,12 @@ async def run_eval(args: argparse.Namespace) -> dict[str, Any]:
                 except Exception as exc:  # noqa: BLE001
                     answer_info = {"answer": "", "errors": [str(exc)], "tools": []}
 
-                judged = {"score": None, "reason": "未启用 judge"}
+                judged: dict[str, Any] = {"score": None, "reason": "未启用 judge", "usage": None}
                 if not args.no_judge:
                     judged = judge_answer(
                         judge_client, args.judge_model, question, truth, answer_info["answer"]
                     )
+                judge_tokens: dict[str, Any] = judged.get("usage") or {}
 
                 results.append(
                     {
@@ -278,6 +353,8 @@ async def run_eval(args: argparse.Namespace) -> dict[str, Any]:
                         "errors": answer_info["errors"],
                         "score": judged["score"],
                         "reason": judged["reason"],
+                        "judge_tokens_in": judge_tokens.get("in"),
+                        "judge_tokens_out": judge_tokens.get("out"),
                         "elapsed_seconds": round(time.perf_counter() - started, 1),
                     }
                 )
@@ -296,6 +373,8 @@ async def run_eval(args: argparse.Namespace) -> dict[str, Any]:
         "dataset_size": len(results),
         "base_url": args.base_url,
         "judge_model": None if args.no_judge else args.judge_model,
+        "judge_enable_thinking": JUDGE_ENABLE_THINKING,
+        "judge_tokens_total": judge_tokens_total(results),
         "results": results,
         "summary": summarize(results),
     }
