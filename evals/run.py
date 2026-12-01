@@ -849,8 +849,6 @@ def main(argv: list[str] | None = None) -> int:
     judge_client = OpenAI(
         base_url=settings.ALIYUN_QWEN_BASE_URL,
         api_key=settings.ALIYUN_QWEN_API_KEY,
-        # TSEC2：判分请求同样带上 X-API-Key（默认 None 时不发头）
-        default_headers={"X-API-Key": args.api_key} if args.api_key else None,
     )
     print(
         f"数据集：{dataset}（{len(questions)} 题）"
