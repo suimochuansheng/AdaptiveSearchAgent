@@ -89,3 +89,9 @@ case_id,module,sub_feature,title,level,auto,priority,precondition,steps,expected
 | `open_issue` | 一行一条，以 `OI-<卡号>-<序号>` 开头；无则留空 |
 
 **只追加自己的行，不改别人的行**；追加后回读校验：总列数恒为 15、枚举值在允许集合内。
+
+## 6. e2e 全绿前置
+
+> **e2e 全绿前置**：后端需 `ENABLE_TOOL_POLICY/ENABLE_HITL/ENABLE_TRACE/ENABLE_METRICS/ENABLE_SKILLS=true`
+> 且 `DEEP_RESEARCH_BACKEND=stub`。缺 SKILLS 时 S4 会 FAIL（不是 SKIP）。
+> 注：`--fast` 参数不存在，"快模式"= 上述 stub 环境变量。
