@@ -30,6 +30,9 @@ poetry install
 
 # （首次）安装 pre-commit Git 钩子
 pre-commit install
+
+# 沙箱下 pre-commit 需要把 virtualenv appdata 重定向进仓库
+export VIRTUALENV_OVERRIDE_APP_DATA="$PWD/.pre-commit-cache/venv-appdata"
 ```
 
 - **Python 版本**: 3.11.15 (CPython)
